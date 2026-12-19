@@ -1,12 +1,53 @@
 """Lectura de datasets de pretest en xlsx, Stata (.dta) y SPSS (.sav)."""
 import io
 import os
+import re
 import tempfile
 
 import pandas as pd
 import pyreadstat
 
 SUPPORTED_EXTENSIONS = (".xlsx", ".xls", ".dta", ".sav")
+
+
+# Texto UTF-8 leído como si fuera Windows-1252: "Ã³" en vez de "ó".
+_CONTINUATION = "".join(
+    bytes([b]).decode("cp1252", errors="ignore") + chr(b) for b in range(0x80, 0xC0)
+)
+_MOJIBAKE = re.compile(f"[\u00c2-\u00f4][{re.escape(_CONTINUATION)}]")
+
+
+def repair_text(text):
+    """Recupera acentos y signos de un texto mal codificado; si no lo está, lo deja igual."""
+    if not isinstance(text, str) or not _MOJIBAKE.search(text):
+        return text
+    raw = bytearray()
+    for char in text:
+        try:
+            raw += char.encode("cp1252")
+        except UnicodeEncodeError:
+            if ord(char) > 0xFF:
+                return text
+            raw.append(ord(char))
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        # Stata corta las etiquetas a 80 bytes y puede partir la última letra.
+        return raw[: e.start].decode("utf-8") if e.reason == "unexpected end of data" else text
+
+
+def _repair_columns(df: pd.DataFrame) -> pd.DataFrame:
+    for col in df.columns:
+        series = df[col]
+        if isinstance(series.dtype, pd.CategoricalDtype):
+            old = list(series.cat.categories)
+            new = [repair_text(c) for c in old]
+            if new != old and len(set(new)) == len(new):
+                df[col] = series.cat.rename_categories(new)
+        elif series.dtype == object:
+            # Una pregunta abierta sin contestar llega como texto vacío, no como perdido.
+            df[col] = series.map(lambda v: None if isinstance(v, str) and not v.strip() else repair_text(v))
+    return df
 
 
 def _dedupe_value_labels(mapping: dict[float, str]) -> dict[float, str]:
@@ -113,5 +154,6 @@ def read_dataset(filename: str, content: bytes) -> tuple[pd.DataFrame, dict[str,
         )
 
     df.columns = [str(c) for c in df.columns]
-    labels = {str(k): str(v) for k, v in labels.items()}
+    df = _repair_columns(df)
+    labels = {str(k): repair_text(str(v)) for k, v in labels.items()}
     return df, labels

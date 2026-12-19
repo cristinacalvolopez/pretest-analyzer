@@ -6,9 +6,12 @@ categoría más baja según el orden lógico de `stats.category_order`
 (numérico, orden de código de Stata/SPSS, o alfabético); el usuario puede
 indicar otra categoría de referencia por variable.
 """
+import warnings
+
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from statsmodels.tools.sm_exceptions import ConvergenceWarning, PerfectSeparationError, PerfectSeparationWarning
 
 from .stats import as_text, category_order, classify_role, is_scale
 
@@ -49,34 +52,29 @@ def _build_design(df: pd.DataFrame, independents: list[str], references: dict[st
     return X, meta
 
 
+def _finite(value) -> float | None:
+    """None si el modelo no pudo estimar el valor (p. ej. predictores redundantes)."""
+    return float(value) if np.isfinite(value) else None
+
+
 def _format_coefficients(model, meta: list[dict], with_odds_ratio: bool) -> list[dict]:
     meta_by_col = {m["column"]: m for m in meta}
     rows = []
     for name in model.params.index:
-        entry = meta_by_col.get(name)
-        if name == "const":
-            term = "Constante"
-            variable = None
-        elif entry is None:
-            term = name
-            variable = None
-        elif entry["type"] == "numeric":
-            term = entry["variable"]
-            variable = entry["variable"]
-        else:
-            term = f'{entry["variable"]} = {entry["category"]} (ref: {entry["reference"]})'
-            variable = entry["variable"]
-
+        entry = meta_by_col.get(name, {})
+        p_value = _finite(model.pvalues[name])
         row = {
-            "term": term,
-            "variable": variable,
-            "coef": float(model.params[name]),
-            "std_err": float(model.bse[name]),
-            "p_value": float(model.pvalues[name]),
-            "significant_at_05": bool(model.pvalues[name] < 0.05),
+            "variable": entry.get("variable"),
+            "category": entry.get("category"),
+            "reference": entry.get("reference"),
+            "coef": _finite(model.params[name]),
+            "std_err": _finite(model.bse[name]),
+            "p_value": p_value,
+            "significant_at_05": p_value is not None and p_value < 0.05,
         }
         if with_odds_ratio:
-            row["odds_ratio"] = float(np.exp(model.params[name]))
+            with np.errstate(over="ignore"):
+                row["odds_ratio"] = _finite(np.exp(model.params[name]))
         rows.append(row)
     return rows
 
@@ -124,10 +122,10 @@ def run_linear(df: pd.DataFrame, dependent: str, independents: list[str], refere
         "type": "linear",
         "dependent": dependent,
         "n": int(model.nobs),
-        "r_squared": float(model.rsquared),
-        "r_squared_adj": float(model.rsquared_adj),
-        "f_statistic": float(model.fvalue) if model.fvalue is not None and not np.isnan(model.fvalue) else None,
-        "f_p_value": float(model.f_pvalue) if model.f_pvalue is not None and not np.isnan(model.f_pvalue) else None,
+        "r_squared": _finite(model.rsquared),
+        "r_squared_adj": _finite(model.rsquared_adj),
+        "f_statistic": _finite(model.fvalue) if model.fvalue is not None else None,
+        "f_p_value": _finite(model.f_pvalue) if model.f_pvalue is not None else None,
         "coefficients": _format_coefficients(model, meta, with_odds_ratio=False),
     }
 
@@ -149,9 +147,21 @@ def run_logistic(df: pd.DataFrame, dependent: str, independents: list[str], refe
     X = sm.add_constant(X, has_constant="add")
 
     try:
-        model = sm.Logit(y, X).fit(disp=0)
+        with warnings.catch_warnings():
+            # Con separación perfecta los coeficientes no significan nada.
+            warnings.simplefilter("error", PerfectSeparationWarning)
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            model = sm.Logit(y, X).fit(disp=0)
+        converged = model.mle_retvals["converged"]
+    except (PerfectSeparationWarning, PerfectSeparationError):
+        converged = False
     except Exception as e:
         raise ValueError(f"No se pudo estimar el modelo: {e}")
+    if not converged:
+        raise ValueError(
+            "No se puede calcular: alguna de las preguntas elegidas acierta siempre, o casi siempre, la respuesta. "
+            "Quita la que sea casi igual a la que quieres entender."
+        )
 
     return {
         "type": "logistic",
@@ -159,7 +169,16 @@ def run_logistic(df: pd.DataFrame, dependent: str, independents: list[str], refe
         "dependent_reference": dep_ref,
         "dependent_event": dep_event,
         "n": int(model.nobs),
-        "pseudo_r_squared": float(model.prsquared) if not np.isnan(model.prsquared) else None,
-        "log_likelihood": float(model.llf),
+        "pseudo_r_squared": _finite(model.prsquared),
+        "log_likelihood": _finite(model.llf),
         "coefficients": _format_coefficients(model, meta, with_odds_ratio=True),
     }
+
+
+def run_model(df: pd.DataFrame, dependent: str, independents: list[str], references: dict[str, str]) -> dict:
+    """Elige el modelo según la variable dependiente: lineal si es numérica, logístico si tiene dos respuestas."""
+    if is_scale(df[dependent]):
+        return run_linear(df, dependent, independents, references)
+    if df[dependent].nunique() == 2:
+        return run_logistic(df, dependent, independents, references)
+    raise ValueError("Solo se puede explicar una pregunta numérica o con exactamente dos respuestas.")

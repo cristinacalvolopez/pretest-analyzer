@@ -1,34 +1,30 @@
 # Pretest Analyzer
 
-Aplicación para explorar datos de pretest (Excel, Stata o SPSS) sin salir del
-navegador: estadísticos descriptivos, gráficos, tablas cruzadas con
-chi-cuadrado, recodificación de variables, conjuntos de respuesta múltiple y
-regresión lineal/logística.
+Aplicación para ver qué dicen los datos de un pretest (Excel, Stata o SPSS) sin
+escribir código: eliges una pregunta, ves las respuestas y, si quieres, las
+comparas por grupos.
 
 Los datos se procesan solo en memoria mientras la aplicación está en marcha;
 no se escriben en disco ni se envían a ningún servidor externo.
 
-## Características
+## Qué se puede hacer
 
-- Lee archivos `.xlsx`, `.xls`, `.dta` (Stata) y `.sav` (SPSS), incluyendo
-  etiquetas de variable y de valor cuando el archivo las trae.
-- Detecta automáticamente variables numéricas, categóricas y abiertas (texto
-  libre, fechas o identificadores), y muestra las
-  categorías en su orden natural (numérico o el definido en el archivo
-  original), no por frecuencia.
-- Estadísticos descriptivos (media, desviación típica, mediana, cuartiles) e
-  histograma para variables numéricas; tabla de frecuencias y gráfico de
-  barras para categóricas, con media y mediana si son escalas numéricas.
-- Tablas cruzadas con test de chi-cuadrado (estadístico, grados de libertad,
-  p-valor, V de Cramér), porcentajes de columna y aviso si hay frecuencias
-  esperadas bajas.
-- Recodificación de variables: crea una nueva variable categórica a partir de
-  rangos numéricos o agrupando categorías existentes, sin modificar la
-  variable original.
-- Renombrado de variables y edición de etiquetas de categoría.
-- Conjuntos de respuesta múltiple al estilo SPSS ($mrsets): dicotomías o
-  categorías compartidas, con tabla de frecuencias de respuestas y de casos.
-- Regresión lineal múltiple y logística sobre las variables cargadas.
+- **Abrir** archivos `.xlsx`, `.xls`, `.dta` (Stata) y `.sav` (SPSS), con sus
+  etiquetas de variable y de valor.
+- **Ver cada pregunta** con un gráfico: porcentajes en las categóricas; media,
+  cuartiles e histograma en las numéricas; listado de respuestas en las abiertas.
+- **Comparar por grupos**, con una conclusión en lenguaje sencillo y la prueba
+  estadística a un clic: chi-cuadrado y V de Cramér, o ANOVA de Welch y eta
+  cuadrado para comparar medias.
+- **Revisar los avisos**: respuestas del tipo «no sabe / no contesta»,
+  cuestionarios repetidos y preguntas vacías o en las que todo el mundo responde
+  lo mismo.
+- **Editar las preguntas**: cambiar títulos y respuestas, unir categorías,
+  excluir valores y agrupar números en tramos. Todos los cambios se pueden
+  deshacer y el archivo original no se modifica.
+- **Unir varias columnas** en una pregunta de respuesta múltiple.
+- **Buscar relaciones** entre preguntas con regresión lineal o logística.
+- **Descargar** las tablas en Excel y los gráficos como imagen.
 
 ## Cómo empezar
 
@@ -124,10 +120,12 @@ uvicorn app.main:app --reload
 app/
   main.py         # rutas FastAPI
   readers.py      # lectura de xlsx / dta / sav (datos y etiquetas)
-  stats.py        # descriptivos, orden de categorías, chi-cuadrado, recodificación
+  stats.py        # descriptivos, orden de categorías, pruebas, recodificación
   mrsets.py       # conjuntos de respuesta múltiple (estilo SPSS)
+  review.py       # avisos sobre los datos
+  export.py       # descarga de tablas en Excel
   regression.py   # regresión lineal y logística
-  store.py        # almacén de sesiones en memoria
+  store.py        # almacén de sesiones en memoria y deshacer
 static/
   index.html
   styles.css

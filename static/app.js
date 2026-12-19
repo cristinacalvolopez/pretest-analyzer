@@ -1,1141 +1,895 @@
 (() => {
   "use strict";
 
-  const SERIES_COLORS = [
-    "var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)",
-    "var(--series-5)", "var(--series-6)", "var(--series-7)", "var(--series-8)",
-  ];
+  const $ = (id) => document.getElementById(id);
+  const root = $("root");
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const num = (x, d = 1) => (x === null || x === undefined ? "—" : x.toLocaleString("es-ES", { maximumFractionDigits: d }));
+  const pct = (n, total) => `${num(total ? (n / total) * 100 : 0, 0)}%`;
+  const pText = (p) => (p === null ? "p no disponible" : p < 0.001 ? "p < 0,001" : `p = ${num(p, 3)}`);
+  const people = (n) => `${num(n, 0)} ${n === 1 ? "persona" : "personas"}`;
 
+  const MAX_STACK = 7;
   const state = {
-    sessionId: null,
-    variables: [],
-    activeVar: null,
-    activeVarData: null,
-    mrsets: [],
-    activeMrset: null,
-    varListMode: localStorage.getItem("pretest-varlist-mode") || "name",
-    crosstabData: null,
-    crosstabMode: "count",
-    regressionType: "linear",
+    sid: null,
+    data: null,
+    page: "start",
+    mode: "view", // view | edit | cuts | set
+    id: null,
+    by: null,
+    question: null,
+    error: null,
+    search: "",
+    showHidden: false,
+    model: { dependent: null, independents: [], references: {} },
   };
 
-  const el = (id) => document.getElementById(id);
-  const fmt = (n, d = 2) => (n === null || n === undefined || Number.isNaN(n) ? "—" : Number(n).toLocaleString("es-ES", { maximumFractionDigits: d, minimumFractionDigits: 0 }));
-  const fmtP = (p) => (p < 0.001 ? "< 0.001" : fmt(p, 3));
+  // ---------- Servidor ----------
 
-  function varHeadingHtml(name, label) {
-    if (label && label !== name) {
-      return `${escapeHtml(label)} <span class="var-technical-name">(${escapeHtml(name)})</span>`;
+  async function api(path, body, method) {
+    const options = { method: method || (body === undefined ? "GET" : "POST") };
+    if (body instanceof FormData) options.body = body;
+    else if (body !== undefined) {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify(body);
     }
-    return escapeHtml(name);
-  }
-
-  const ROLE_BADGES = { numeric: "num", categorical: "cat", open: "abierta" };
-  const roleBadge = (role) => `<span class="badge badge--${role}">${ROLE_BADGES[role]}</span>`;
-
-  async function postJson(url, body) {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Ha ocurrido un error.");
+    let res;
+    try {
+      res = await fetch(`/api/${path}`, options);
+    } catch {
+      throw new Error("La aplicación se ha cerrado. Vuelve a abrirla para seguir.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Algo ha fallado. Inténtalo de nuevo.");
     return data;
   }
+  const call = (path, body, method) => api(`${state.sid}/${path}`, body, method);
+  const query = (params) => `?${new URLSearchParams(Object.entries(params).filter(([, v]) => v))}`;
 
-  // ---------- Theme ----------
-  function initTheme() {
-    const saved = localStorage.getItem("pretest-theme");
-    if (saved) document.documentElement.setAttribute("data-theme", saved);
-    updateThemeIcon();
-  }
-  function updateThemeIcon() {
-    const current = document.documentElement.getAttribute("data-theme");
-    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const isDark = current ? current === "dark" : prefersDark;
-    el("themeIcon").innerHTML = isDark ? "&#9788;" : "&#9789;";
-  }
-  el("themeToggle").addEventListener("click", () => {
-    const current = document.documentElement.getAttribute("data-theme");
-    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const isDark = current ? current === "dark" : prefersDark;
-    const next = isDark ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    localStorage.setItem("pretest-theme", next);
-    updateThemeIcon();
-  });
-  initTheme();
+  // ---------- Preguntas ----------
 
-  // ---------- Tooltip ----------
-  const tooltipEl = el("tooltip");
-  function showTooltip(evt, text) {
-    tooltipEl.textContent = text;
-    tooltipEl.hidden = false;
-    tooltipEl.style.left = evt.clientX + "px";
-    tooltipEl.style.top = (evt.clientY - 10) + "px";
-  }
-  function moveTooltip(evt) {
-    tooltipEl.style.left = evt.clientX + "px";
-    tooltipEl.style.top = (evt.clientY - 10) + "px";
-  }
-  function hideTooltip() { tooltipEl.hidden = true; }
+  const variable = (name) => state.data.variables.find((v) => v.name === name);
+  const labelOf = (name) => variable(name)?.label ?? name;
 
-  // ---------- Modal ----------
-  const modalOverlay = el("modalOverlay");
-  const modalBody = el("modalBody");
-
-  function openModal(html) {
-    modalBody.innerHTML = html;
-    modalOverlay.hidden = false;
-    modalBody.querySelectorAll(".modal-close").forEach((b) => b.addEventListener("click", closeModal));
-  }
-  function closeModal() {
-    modalOverlay.hidden = true;
-    modalBody.innerHTML = "";
-  }
-  modalOverlay.addEventListener("click", (e) => { if (e.target === modalOverlay) closeModal(); });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modalOverlay.hidden) closeModal(); });
-
-  function showModalError(message) {
-    const errEl = el("modalError");
-    if (errEl) { errEl.hidden = false; errEl.textContent = message; }
+  /** Lista de la izquierda: un conjunto ocupa el lugar de su primera pregunta. */
+  function listItems() {
+    const { variables, mrsets } = state.data;
+    const inSet = new Map();
+    mrsets.forEach((m) => m.variables.forEach((v) => inSet.has(v) || inSet.set(v, m)));
+    const shown = new Set();
+    const items = [];
+    variables.forEach((v) => {
+      const set = inSet.get(v.name);
+      if (set && !shown.has(set.id)) {
+        shown.add(set.id);
+        items.push({ id: `mr:${set.id}`, label: set.label, name: "" });
+      }
+      items.push({ id: v.name, label: v.label, name: v.name, hidden: v.hidden, member: Boolean(set) });
+    });
+    return items;
   }
 
-  // ---------- Upload ----------
-  const dropzone = el("dropzone");
-  const fileInput = el("fileInput");
-  const uploadStatus = el("uploadStatus");
-
-  ["dragenter", "dragover"].forEach((evtName) =>
-    dropzone.addEventListener(evtName, (e) => { e.preventDefault(); dropzone.classList.add("is-dragover"); })
-  );
-  ["dragleave", "drop"].forEach((evtName) =>
-    dropzone.addEventListener(evtName, (e) => { e.preventDefault(); dropzone.classList.remove("is-dragover"); })
-  );
-  dropzone.addEventListener("drop", (e) => {
-    const file = e.dataTransfer.files[0];
-    if (file) handleUpload(file);
-  });
-  fileInput.addEventListener("change", () => {
-    if (fileInput.files[0]) handleUpload(fileInput.files[0]);
-  });
-
-  function setUploadStatus(message, type) {
-    uploadStatus.hidden = !message;
-    uploadStatus.textContent = message || "";
-    uploadStatus.className = "upload-status" + (type ? ` is-${type}` : "");
+  function visibleItems() {
+    const q = state.search.trim().toLowerCase();
+    return listItems().filter((i) => {
+      if (Boolean(i.hidden) !== state.showHidden) return false;
+      return q ? `${i.label} ${i.name}`.toLowerCase().includes(q) : !i.member || state.showHidden;
+    });
   }
 
-  async function handleUpload(file) {
-    const validExt = /\.(xlsx|xls|dta|sav)$/i.test(file.name);
-    if (!validExt) {
-      setUploadStatus("Formato no soportado. Usa .xlsx, .xls, .dta o .sav.", "error");
+  const groupable = (except) =>
+    state.data.variables.filter((v) => !v.hidden && v.role === "categorical" && v.n_unique > 1 && v.name !== except);
+
+  // ---------- Gráficos ----------
+
+  function shades(n) {
+    const stops = [[255, 240, 201], [255, 198, 46], [217, 140, 0]];
+    return Array.from({ length: n }, (_, i) => {
+      const t = n === 1 ? 1 : (i / (n - 1)) * 2;
+      const k = Math.min(1, Math.floor(t));
+      return `rgb(${stops[k].map((c, j) => Math.round(c + (stops[k + 1][j] - c) * (t - k))).join(",")})`;
+    });
+  }
+
+  const barRow = (label, width, value, detail) => `
+    <div class="row"><div>${label}</div><div><div class="bar" style="width:${Math.max(0, width)}%"></div></div><b>${value}</b><span>${detail}</span></div>`;
+
+  function bars(rows, total) {
+    const max = Math.max(...rows.map((r) => r.count), 1);
+    return rows.map((r) => barRow(esc(r.label), (r.count / max) * 100, pct(r.count, total), people(r.count))).join("");
+  }
+
+  const binLabel = (b) => (b.single ? num(b.from) : `${num(b.from, 2)}–${num(b.to, 2)}`);
+
+  function histogram(bins) {
+    const max = Math.max(...bins.map((b) => b.count));
+    const w = 700 / bins.length;
+    return `<svg class="hist" viewBox="0 0 700 250" role="img" aria-label="Cuántas personas hay en cada valor">${bins
+      .map((b, i) => {
+        const h = (b.count / max) * 180;
+        const x = i * w + w / 2;
+        return `<rect x="${i * w + 3}" y="${214 - h}" width="${w - 6}" height="${h}" rx="2"/>
+          <text x="${x}" y="${206 - h}" text-anchor="middle">${b.count || ""}</text>
+          <text class="axis" x="${x}" y="238" text-anchor="middle" ${w < 60 && binLabel(b).length > 6 ? 'style="font-size:11px"' : ""}>${binLabel(b)}</text>`;
+      })
+      .join("")}</svg>`;
+  }
+
+  function statsTable(s) {
+    const cells = [["Media", s.mean], ["Desv. típica", s.sd], ["Mínimo", s.min], ["P25", s.p25], ["Mediana", s.median], ["P75", s.p75], ["Máximo", s.max]];
+    return `<details><summary>Ver todos los estadísticos</summary><div class="scroll"><table>
+      ${cells.map(([k, v]) => `<tr><td>${k}</td><td>${num(v, 2)}</td></tr>`).join("")}</table></div></details>`;
+  }
+
+  // ---------- Contenido de una pregunta ----------
+
+  function viewAlone(q) {
+    const s = q.stats;
+    if (q.kind === "multi") {
+      const single = q.type === "dichotomy" || q.n_responses > q.n_cases;
+      return `${q.warning ? `<p class="error">${esc(q.warning)}</p>` : ""}${q.n_responses ? bars(q.categories, q.n_cases) : ""}
+        ${single && q.n_responses ? '<p class="muted small">Cada persona podía dar varias respuestas, por eso pueden sumar más del 100%.</p>' : ""}`;
+    }
+    if (s.n === s.missing) return '<p class="say first">Nadie ha respondido a esta pregunta.</p>';
+    if (q.kind === "numeric") {
+      return `<p class="say first">De media, <b>${num(s.mean)}</b>. La mitad central está entre ${num(s.p25)} y ${num(s.p75)}.</p>
+        ${histogram(q.bins)}${statsTable(s)}`;
+    }
+    if (q.kind === "open") {
+      const total = s.n_unique;
+      return `<ul class="answers">${q.frequencies.map((f) => `<li><span>${esc(f.label)}</span>${f.count > 1 ? `<span class="muted">${f.count} veces</span>` : ""}</li>`).join("")}</ul>
+        ${total > q.frequencies.length ? `<p class="muted small">Se muestran ${q.frequencies.length} de ${num(total, 0)} respuestas distintas. Al descargar la tabla salen todas.</p>` : ""}`;
+    }
+    const scale = s.mean === undefined ? "" : `<p class="say">Si es una escala, la media es <b>${num(s.mean, 2)}</b>.</p>${statsTable(s)}`;
+    return bars(q.frequencies, s.n - s.missing) + scale;
+  }
+
+  const strength = (v, limits) => ["muy débil", "débil", "moderada", "fuerte"][limits.filter((l) => v >= l).length];
+
+  function conclusion(p, effect, limits, by) {
+    if (p === null) return "";
+    return p < 0.05
+      ? `<p class="say"><b>Las respuestas cambian según «${esc(by)}».</b> La relación es ${strength(effect, limits)}.</p>`
+      : `<p class="say"><b>No se aprecian diferencias claras según «${esc(by)}».</b></p>`;
+  }
+
+  function viewCompared(q) {
+    const c = q.comparison;
+    if (q.kind === "multi") {
+      if (c.warning) return `<p class="error">${esc(c.warning)}</p>`;
+      const max = Math.max(...c.groups.flatMap((g) => g.counts.map((n) => (g.n ? n / g.n : 0))), 0.01);
+      return `${c.options.map((o, i) => `<div class="option"><div>${esc(o)}</div>${c.groups
+          .map((g) => barRow(esc(g.label), g.n ? (g.counts[i] / g.n / max) * 100 : 0, pct(g.counts[i], g.n), people(g.counts[i]))).join("")}</div>`).join("")}
+        <p class="muted small">Porcentaje de personas de cada grupo. Podían dar varias respuestas, por eso pueden sumar más del 100%.</p>`;
+    }
+    if (q.kind === "numeric") {
+      const low = Math.min(0, ...c.groups.map((g) => g.mean));
+      const max = Math.max(...c.groups.map((g) => g.mean - low)) || 1;
+      const t = c.test;
+      return `<p class="muted small">Media de cada grupo</p>
+        ${c.groups.map((g) => barRow(esc(g.label), ((g.mean - low) / max) * 100, num(g.mean), people(g.n))).join("")}
+        ${t ? conclusion(t.p_value, t.eta2, [0.01, 0.06, 0.14], q.by_label) : '<p class="muted">Hay grupos con muy pocas personas o sin variación: no se puede hacer la prueba estadística.</p>'}
+        <details><summary>Ver la tabla${t ? " y la prueba estadística" : ""}</summary><div class="scroll"><table>
+          <tr><th></th><th>Personas</th><th>Media</th><th>Desv. típica</th></tr>
+          ${c.groups.map((g) => `<tr><td>${esc(g.label)}</td><td>${g.n}</td><td>${num(g.mean, 2)}</td><td>${num(g.sd, 2)}</td></tr>`).join("")}</table></div>
+          ${t ? `<p class="muted">ANOVA de Welch: F = ${num(t.statistic, 2)}; gl = ${num(t.df1)} y ${num(t.df2)}; ${pText(t.p_value)}; eta² = ${num(t.eta2, 3)}</p>` : ""}</details>`;
+    }
+    const chi = c.chi2;
+    const drawn = c.row_labels.length <= MAX_STACK;
+    const colors = shades(c.row_labels.length);
+    const chart = !drawn ? "" : `
+      <div class="legend">${c.row_labels.map((l, i) => `<span><i style="background:${colors[i]}"></i>${esc(l)}</span>`).join("")}</div>
+      ${c.col_labels.map((g, j) => `<div class="stack"><div>${esc(g)}<small>${people(c.col_totals[j])}</small></div><div class="stack-bar">${c.row_labels
+          .map((l, i) => c.table[i][j] ? `<div style="width:${c.col_pct[i][j]}%;background:${colors[i]}" title="${esc(l)}: ${people(c.table[i][j])}">${c.col_pct[i][j] >= 7 ? `${num(c.col_pct[i][j], 0)}%` : ""}</div>` : "").join("")}</div></div>`).join("")}`;
+    return `${chart}${conclusion(chi.p_value, c.cramers_v, [0.1, 0.3, 0.5], q.by_label)}
+      ${c.low_expected_warning ? '<p class="muted">Hay grupos con muy pocas respuestas: tómalo con cautela.</p>' : ""}
+      <details ${drawn ? "" : "open"}><summary>Ver la tabla y la prueba estadística</summary><div class="scroll"><table>
+        <tr><th></th>${c.col_labels.map((l) => `<th>${esc(l)}</th>`).join("")}<th>Total</th></tr>
+        ${c.row_labels.map((l, i) => `<tr><td>${esc(l)}</td>${c.table[i].map((n, j) => `<td>${n} (${num(c.col_pct[i][j], 0)}%)</td>`).join("")}<td>${c.row_totals[i]} (${pct(c.row_totals[i], c.total)})</td></tr>`).join("")}
+        <tr><td>Total</td>${c.col_totals.map((n) => `<td>${n}</td>`).join("")}<td>${c.total}</td></tr></table></div>
+        <p class="muted">Porcentajes de cada columna. Chi-cuadrado = ${num(chi.statistic, 2)}; gl = ${chi.dof}; ${pText(chi.p_value)}; V de Cramér = ${num(c.cramers_v, 3)}</p></details>`;
+  }
+
+  const heading = (text) => `<h1 class="${text.length > 90 ? "long" : ""}">${esc(text)}</h1>`;
+
+  function viewQuestion() {
+    const q = state.question;
+    if (state.error && !q) return `<p class="error">${esc(state.error)}</p>`;
+    if (!q) return "";
+    const answered = q.kind === "multi" ? q.n_cases : q.stats.n - q.stats.missing;
+    const missing = state.data.n_rows - answered;
+    const buttons = [];
+    if (q.kind === "multi") buttons.push('<button class="btn" data-do="removeSet">Separar preguntas</button>');
+    else {
+      if (variable(q.id).is_scale && answered) buttons.push('<button class="btn" data-do="cuts">Agrupar</button>');
+      buttons.push('<button class="btn" data-do="edit">Editar</button>');
+    }
+    buttons.push('<button class="btn" data-do="download">Descargar</button>');
+    const canCompare = q.kind !== "open" && answered;
+    const hidden = q.kind !== "multi" && variable(q.id).hidden;
+    return `<div class="top">${heading(q.label)}<div class="actions">${buttons.join("")}</div></div>
+      <p class="sub">${q.name && q.name !== q.label ? `${esc(q.name)} · ` : ""}${num(answered, 0)} respuestas${missing ? ` · ${num(missing, 0)} sin responder` : ""}${hidden ? ' · <button class="link" data-do="unhide">Volver a mostrarla en la lista</button>' : ""}</p>
+      ${canCompare ? `<div class="compare"><span>Comparar por</span>
+        <button class="pick ${state.by ? "" : "empty"}" data-do="pickBy">${state.by ? esc(labelOf(state.by)) : "elige un grupo"}</button>
+        ${state.by ? '<button class="link small" data-do="clearBy">Quitar</button>' : ""}
+        ${state.by && q.kind === "categorical" ? '<button class="link small" data-do="swap">Intercambiar</button>' : ""}</div>` : ""}
+      ${state.error ? `<p class="error">${esc(state.error)}</p>` : q.comparison ? viewCompared(q) : viewAlone(q)}`;
+  }
+
+  // ---------- Editar, agrupar, unir ----------
+
+  function viewEdit() {
+    const q = state.question;
+    const categories = q.kind === "categorical" ? q.frequencies : [];
+    return `<form data-form="edit"><label class="field"><span>Pregunta</span><input class="text" name="label" value="${esc(q.label)}"></label>
+      <label class="field"><span>Nombre corto <em>(el de la columna en tu archivo)</em></span><input class="text short" name="name" value="${esc(q.name)}" required></label>
+      ${categories.length ? `<div class="field"><span>Respuestas <em>(si pones el mismo nombre a dos, se unen)</em></span>
+        ${categories.map((f) => `<div class="edit-row"><input class="text" data-value="${esc(f.label)}" value="${esc(f.label)}" aria-label="Nombre de ${esc(f.label)}"><span>${people(f.count)}</span><label class="check small"><input type="checkbox" data-missing="${esc(f.label)}"> No contar</label></div>`).join("")}</div>
+        <label class="check"><input type="checkbox" name="as_new"> Guardar como pregunta nueva y dejar esta como está</label>` : ""}
+      ${q.kind === "numeric" ? '<label class="field"><span>Valores que no deben contar <em>(por ejemplo: 98, 99)</em></span><input class="text short" name="codes" inputmode="numeric"></label>' : ""}
+      <p class="error" data-error hidden></p>
+      <div class="form-end"><button class="btn main">Guardar</button><button type="button" class="btn" data-do="cancel">Cancelar</button>
+      ${variable(q.id).hidden ? "" : '<button type="button" class="link" data-do="hide" style="margin-left:auto">Ocultar de la lista</button>'}</div></form>`;
+  }
+
+  function freeName(base) {
+    let name = base;
+    for (let i = 2; variable(name); i++) name = `${base}${i}`;
+    return name;
+  }
+
+  function viewCuts() {
+    const q = state.question;
+    const s = q.stats;
+    return `${heading(`Agrupar «${q.label}»`)}<p class="sub">Va de ${num(s.min, 2)} a ${num(s.max, 2)}. Se creará una pregunta nueva; esta no cambia.</p>
+      <form data-form="cuts"><label class="field"><span>¿Dónde empieza cada grupo nuevo? <em>(por ejemplo: 30; 45; 65)</em></span><input class="text short" name="cuts" autocomplete="off"></label>
+      <div id="groups"></div>
+      <label class="field"><span>Título</span><input class="text" name="label" value="${esc(`${q.label} (agrupada)`)}"></label>
+      <label class="field"><span>Nombre corto</span><input class="text short" name="name" value="${esc(freeName(`${q.name}_grupos`))}" required></label>
+      <p class="error" data-error hidden></p>
+      <div class="form-end"><button class="btn main" disabled>Crear pregunta</button><button type="button" class="btn" data-do="cancel">Cancelar</button></div></form>`;
+  }
+
+  const parseNumbers = (text) => {
+    // Con punto y coma o espacios, la coma es decimal ("2,5; 4"); si no, separa números ("30,45").
+    const parts = /[;\s]/.test(text.trim().replace(/,\s+/g, ",")) ? text.replace(/,\s/g, " ").split(/[;\s]+/).map((p) => p.replace(",", ".")) : text.replace(/,\s+/g, ",").split(",");
+    const filled = parts.map((p) => p.trim()).filter(Boolean);
+    const numbers = filled.map(Number);
+    return numbers.some(Number.isNaN) ? null : numbers;
+  };
+
+  let previewToken = 0;
+  async function previewCuts(form) {
+    const token = ++previewToken;
+    const box = $("groups");
+    const submit = form.querySelector(".main");
+    const numbers = parseNumbers(form.elements.cuts.value);
+    submit.disabled = true;
+    if (!numbers || !numbers.length) {
+      box.innerHTML = numbers ? "" : '<p class="error">Escribe solo números, separados por punto y coma.</p>';
       return;
     }
-    setUploadStatus("Procesando archivo…", "loading");
-    const formData = new FormData();
-    formData.append("file", file);
     try {
-      const res = await fetch("/api/upload", { method: "POST", body: formData });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Error al procesar el archivo.");
-      setUploadStatus("", null);
-      onDatasetLoaded(data);
+      const r = await call("cuts", { var: state.id, cuts: numbers, preview: true });
+      if (token !== previewToken || !box.isConnected) return;
+      const last = r.cuts.length;
+      const name = (i) => {
+        if (i === 0) return `Menos de ${num(r.cuts[0], 4)}`;
+        if (i === last) return `${num(r.cuts[last - 1], 4)} o más`;
+        const to = r.integers && Number.isInteger(r.cuts[i]) ? r.cuts[i] - 1 : null;
+        if (to === r.cuts[i - 1]) return num(to, 4);
+        return to === null ? `De ${num(r.cuts[i - 1], 4)} a menos de ${num(r.cuts[i], 4)}` : `De ${num(r.cuts[i - 1], 4)} a ${num(to, 4)}`;
+      };
+      box.innerHTML = `<div class="field"><span>Grupos</span>${r.counts.map((n, i) => `<div class="edit-row"><input class="text" data-group value="${esc(name(i))}" aria-label="Nombre del grupo ${i + 1}"><span>${people(n)}</span></div>`).join("")}</div>`;
+      box.dataset.cuts = JSON.stringify(r.cuts);
+      submit.disabled = false;
     } catch (err) {
-      setUploadStatus(err.message, "error");
+      if (token === previewToken) box.innerHTML = `<p class="error">${esc(err.message)}</p>`;
     }
   }
 
-  function onDatasetLoaded(data) {
-    state.sessionId = data.session_id;
-    state.variables = data.variables;
-    state.activeVar = null;
-    state.activeVarData = null;
-    state.mrsets = [];
-    state.activeMrset = null;
-
-    el("fileMeta").textContent = `${data.filename} · ${data.n_rows.toLocaleString("es-ES")} filas · ${data.n_cols} variables`;
-    el("resetBtn").hidden = false;
-    el("uploadScreen").hidden = true;
-    el("appScreen").hidden = false;
-
-    renderVarList("");
-    populateCrossSelects();
-    renderMrsetList();
-    populateRegressionDependent();
-
-    el("describeEmpty").hidden = false;
-    el("describeContent").hidden = true;
-    el("crosstabEmpty").hidden = false;
-    el("crosstabContent").hidden = true;
-    el("mrsetEmpty").hidden = false;
-    el("mrsetContent").hidden = true;
-    el("regressionEmpty").hidden = false;
-    el("regressionContent").hidden = true;
+  function viewSet() {
+    return `${heading("Unir varias preguntas en una")}<p class="sub">Para preguntas de respuesta múltiple: cuando cada opción ocupa su propia columna, o cuando se pedía una primera, segunda y tercera respuesta.</p>
+      <form data-form="set"><label class="field"><span>Título de la pregunta</span><input class="text" name="label" placeholder="¿Por qué medios se informó?" required></label>
+      <div class="field"><span>Preguntas que la forman <em id="picked"></em></span><input class="search" type="search" data-filter placeholder="Buscar pregunta" aria-label="Buscar pregunta">
+        <div class="choices">${state.data.variables.filter((v) => !v.hidden && v.n_unique).map((v) => `<label class="check top-align"><input type="checkbox" name="vars" value="${esc(v.name)}"><span>${esc(v.label)}${v.label !== v.name ? `<small>${esc(v.name)}</small>` : ""}</span></label>`).join("")}</div></div>
+      <div id="setType"></div><p class="error" data-error hidden></p>
+      <div class="form-end"><button class="btn main" disabled>Unir preguntas</button><button type="button" class="btn" data-do="cancel">Cancelar</button></div></form>`;
   }
 
-  el("resetBtn").addEventListener("click", async () => {
-    if (state.sessionId) {
-      fetch(`/api/session/${state.sessionId}`, { method: "DELETE" }).catch(() => {});
-    }
-    state.sessionId = null;
-    state.variables = [];
-    state.activeVar = null;
-    state.activeVarData = null;
-    state.mrsets = [];
-    state.activeMrset = null;
-    fileInput.value = "";
-    el("fileMeta").textContent = "Sube un archivo para empezar";
-    el("resetBtn").hidden = true;
-    el("appScreen").hidden = true;
-    el("uploadScreen").hidden = false;
-    setUploadStatus("", null);
-  });
-
-  // ---------- Sidebar / variable list ----------
-  el("varSearch").addEventListener("input", (e) => renderVarList(e.target.value));
-
-  el("varListModeToggle").querySelectorAll(".segmented__btn").forEach((btn) => {
-    btn.classList.toggle("is-active", btn.dataset.mode === state.varListMode);
-    btn.addEventListener("click", () => {
-      state.varListMode = btn.dataset.mode;
-      localStorage.setItem("pretest-varlist-mode", state.varListMode);
-      el("varListModeToggle").querySelectorAll(".segmented__btn").forEach((b) => b.classList.toggle("is-active", b === btn));
-      renderVarList(el("varSearch").value);
-    });
-  });
-
-  function renderVarList(filterText) {
-    const list = el("varList");
-    const q = filterText.trim().toLowerCase();
-    // Se mantiene siempre el orden original del fichero (state.variables ya
-    // llega en ese orden); el toggle Nombre/Etiqueta solo cambia qué texto
-    // se muestra como principal, nunca el orden.
-    const filtered = state.variables.filter((v) =>
-      v.name.toLowerCase().includes(q) || (v.label || "").toLowerCase().includes(q)
-    );
-    const byLabel = state.varListMode === "label";
-    list.innerHTML = "";
-    filtered.forEach((v) => {
-      const primary = byLabel ? (v.label || v.name) : v.name;
-      const secondary = v.label && v.label !== v.name ? (byLabel ? v.name : v.label) : null;
-      const item = document.createElement("div");
-      item.className = "var-item" + (state.activeVar === v.name ? " is-active" : "");
-      item.innerHTML = `
-        <div style="min-width:0">
-          <div class="var-item__name" title="${escapeHtml(primary)}">${escapeHtml(primary)}</div>
-          <div class="var-item__meta">${secondary ? `${escapeHtml(secondary)} · ` : ""}${v.n_unique} valores · ${v.n_missing} perdidos</div>
-        </div>
-        ${roleBadge(v.role)}
-      `;
-      item.addEventListener("click", () => selectVariable(v.name));
-      list.appendChild(item);
-    });
-  }
-
-  async function selectVariable(name) {
-    state.activeVar = name;
-    renderVarList(el("varSearch").value);
-    el("describeEmpty").hidden = true;
-    const content = el("describeContent");
-    content.hidden = false;
-    content.innerHTML = `<div class="empty-state">Cargando…</div>`;
-
+  let setToken = 0;
+  async function refreshSet(form) {
+    const token = ++setToken;
+    const vars = [...form.querySelectorAll('[name="vars"]:checked')].map((i) => i.value);
+    $("picked").textContent = vars.length ? `(${vars.length} elegidas)` : "";
+    form.querySelector(".main").disabled = true;
+    if (vars.length < 2) { $("setType").innerHTML = ""; return; }
     try {
-      const res = await fetch(`/api/variable/${state.sessionId}/${encodeURIComponent(name)}`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Error al cargar la variable.");
-      state.activeVarData = data;
-      renderDescribe(name, data);
+      const r = await call(`values${query({ vars: vars.join("\n") })}`);
+      if (token !== setToken || !form.isConnected) return;
+      const yes = r.values.find((v) => /^(1|s[ií]|yes|true|x|marcad[oa]|seleccionad[oa]|mencionad[oa])$/i.test(v)) ?? r.values[0];
+      const boxes = r.max_per_var <= 2;
+      $("setType").innerHTML = `<div class="field"><span>¿Cómo se respondía?</span>
+        <label class="check"><input type="radio" name="type" value="dichotomy" ${boxes ? "checked" : ""}><span>Marcando casillas. La opción se eligió si pone <select name="value">${r.values.map((v) => `<option ${v === yes ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></span></label>
+        <label class="check" style="margin-top:10px"><input type="radio" name="type" value="category" ${boxes ? "" : "checked"}> Con varias respuestas de una misma lista</label></div>`;
+      form.querySelector(".main").disabled = false;
     } catch (err) {
-      content.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+      if (token === setToken) $("setType").innerHTML = `<p class="error">${esc(err.message)}</p>`;
     }
   }
 
-  function renderDescribe(name, data) {
-    const content = el("describeContent");
-    const actions = `
-      <div class="var-actions">
-        <button class="btn btn--ghost btn--sm" data-action="rename">Renombrar</button>
-        ${data.role === "categorical" ? '<button class="btn btn--ghost btn--sm" data-action="relabel">Editar etiquetas</button>' : ""}
-        <button class="btn btn--ghost btn--sm" data-action="recode">Recodificar</button>
-      </div>
-    `;
+  // ---------- Avisos ----------
 
-    if (data.role === "numeric") {
-      const s = data.stats;
-      content.innerHTML = `
-        <div class="card">
-          <div class="var-card-header">
-            <h3>${varHeadingHtml(name, data.label)} <span class="badge badge--numeric">numérica</span></h3>
-            ${actions}
-          </div>
-          <div class="stat-grid">
-            ${statTile("N", s.n)}
-            ${statTile("Perdidos", s.missing)}
-            ${statTile("Media", fmt(s.mean))}
-            ${statTile("Desv. típica", fmt(s.sd))}
-            ${statTile("Mínimo", fmt(s.min))}
-            ${statTile("P25", fmt(s.p25))}
-            ${statTile("Mediana", fmt(s.median))}
-            ${statTile("P75", fmt(s.p75))}
-            ${statTile("Máximo", fmt(s.max))}
-          </div>
-        </div>
-        <div class="card">
-          <h3>Distribución (histograma)</h3>
-          <div id="histChart" class="chart"></div>
-        </div>
-      `;
-      renderHistogram(el("histChart"), data.histogram);
+  const plural = (n, one, many) => (n === 1 ? one : many.replace("#", num(n, 0)));
+  const NOTICES = {
+    nonresponse: (n) => [
+      n.items.length === 1 ? `${people(n.items[0].n)} ${n.items[0].n === 1 ? "tiene" : "tienen"} «${n.items[0].values.join("», «")}» en «${n.items[0].label}»` : `En ${n.items.length} preguntas hay respuestas como «${n.items[0].values[0]}»`,
+      "Parecen significar que la persona no contestó. Si las marcas como sin responder, no contarán en los porcentajes.", "Marcar como sin responder", "Marcadas como sin responder"],
+    duplicates: (n) => [plural(n.n, "Hay un cuestionario repetido", "Hay # cuestionarios repetidos"), "Sus respuestas son idénticas a las de otra persona en todas las preguntas cerradas.", n.n === 1 ? "Quitar el repetido" : "Quitar los repetidos", "Repetidos quitados"],
+    empty: (n) => [plural(n.items.length, `Nadie ha respondido a «${n.items[0].label}»`, "Nadie ha respondido a # preguntas"), plural(n.items.length, "Puedes ocultarla para que no estorbe en la lista.", "Puedes ocultarlas para que no estorben en la lista."), "Ocultar", "Ocultado de la lista"],
+    constant: (n) => [plural(n.items.length, `Todo el mundo responde lo mismo en «${n.items[0].label}»`, "En # preguntas todo el mundo responde lo mismo"), plural(n.items.length, "No sirve para comparar. Puedes ocultarla para que no estorbe en la lista.", "No sirven para comparar. Puedes ocultarlas para que no estorben en la lista."), "Ocultar", "Ocultado de la lista"],
+  };
+
+  function viewNotices() {
+    const list = state.data.notices;
+    if (!list.length) return `<main><div class="page center">${heading("Todo en orden")}<p class="sub">No queda ningún aviso pendiente.</p></div></main>`;
+    return `<main><div class="page center">${heading(list.length === 1 ? "Una cosa que conviene mirar" : `${list.length} cosas que conviene mirar`)}
+      <p class="sub">Nada cambia hasta que tú lo decidas, y siempre puedes deshacerlo.</p>
+      ${list.map((n) => {
+        const [title, text, action] = NOTICES[n.kind](n);
+        const choose = n.items.length > 1 ? `<details><summary>Ver y elegir cuáles</summary><div class="choices">${n.items.map((i) => `<label class="check top-align"><input type="checkbox" value="${esc(i.var)}" checked><span>${esc(i.label)}${i.values ? `<small>${i.values.map((v) => `«${esc(v)}»`).join(", ")}${i.n ? ` · ${people(i.n)}` : ""}</small>` : i.label !== i.var ? `<small>${esc(i.var)}</small>` : ""}</span></label>`).join("")}</div></details>` : "";
+        return `<section class="notice" data-kind="${n.kind}"><h2>${esc(title)}</h2><p>${text}</p>${choose}<div class="actions"><button class="btn main" data-notice="apply">${action}</button><button class="btn" data-notice="dismiss">Dejarlo así</button></div></section>`;
+      }).join("")}</div></main>`;
+  }
+
+  // ---------- Relaciones ----------
+
+  function viewRelations() {
+    const m = state.model;
+    return `<main><div class="page center">${heading("¿Qué se relaciona con una respuesta?")}
+      <p class="sub">Elige una pregunta numérica o con dos respuestas, y las que podrían estar relacionadas. Verás el peso de cada una descontando las demás.</p>
+      <p class="model-label">Quiero entender</p><button class="pick ${m.dependent ? "" : "empty"}" data-do="pickDependent">${m.dependent ? esc(labelOf(m.dependent)) : "elige una pregunta"}</button>
+      ${m.dependent ? `<p class="model-label" style="margin-top:28px">A partir de</p>
+        ${m.independents.map((v) => `<div class="predictor" data-var="${esc(v)}"><div>${esc(labelOf(v))}</div>${variable(v).role === "categorical" ? `<label class="small muted">comparado con <select data-reference="${esc(v)}"><option>…</option></select></label>` : ""}<button class="link small" data-do="removePredictor">Quitar</button></div>`).join("")}
+        <p><button class="btn" data-do="pickPredictor">Añadir pregunta</button></p>` : ""}
+      <div id="model" aria-live="polite"></div></div></main>`;
+  }
+
+  async function fillReferences() {
+    await Promise.all([...root.querySelectorAll("[data-reference]")].map(async (select) => {
+      const name = select.dataset.reference;
+      try {
+        const q = await call(`question${query({ id: name })}`);
+        select.innerHTML = q.frequencies.map((f) => `<option ${state.model.references[name] === f.label ? "selected" : ""}>${esc(f.label)}</option>`).join("");
+      } catch { select.closest("label").remove(); }
+    }));
+  }
+
+  let modelToken = 0;
+  async function runModel() {
+    const token = ++modelToken;
+    const m = state.model;
+    const box = $("model");
+    if (!box) return;
+    if (!m.dependent || !m.independents.length) { box.innerHTML = ""; return; }
+    let r;
+    try {
+      r = await call("model", m);
+    } catch (err) {
+      if (token === modelToken && box.isConnected) box.innerHTML = `<p class="error">${esc(err.message)}</p>`;
+      return;
+    }
+    if (token !== modelToken || !box.isConnected) return;
+    const logistic = r.type === "logistic";
+    const relevant = [...new Set(r.coefficients.filter((c) => c.variable && c.significant_at_05).map((c) => c.variable))];
+    const fit = logistic ? r.pseudo_r_squared : r.r_squared;
+    let previous = null;
+    const rows = r.coefficients.filter((c) => c.variable).map((c) => {
+      const title = c.category && c.variable !== previous ? `<tr class="group"><td colspan="${logistic ? 5 : 4}">${esc(labelOf(c.variable))}, comparado con «${esc(c.reference)}»</td></tr>` : "";
+      previous = c.variable;
+      return `${title}${row(c.category ?? labelOf(c.variable), c)}`;
+    });
+    function row(label, c) {
+      return `<tr class="${c.significant_at_05 ? "strong" : ""}"><td>${esc(label)}</td><td>${num(c.coef, 3)}</td>${logistic ? `<td>${num(c.odds_ratio, 2)}</td>` : ""}<td>${num(c.std_err, 3)}</td><td>${c.p_value === null ? "—" : c.p_value < 0.001 ? "< 0,001" : num(c.p_value, 3)}</td></tr>`;
+    }
+    const constant = r.coefficients.find((c) => !c.variable);
+    box.innerHTML = `<p class="say" style="margin-top:36px">${relevant.length ? `<b>Hay relación con ${relevant.map((v) => `«${esc(labelOf(v))}»`).join(", ").replace(/, (?=«[^»]*»$)/, " y ")}.</b>` : "<b>No se aprecia una relación clara con ninguna.</b>"}
+      ${logistic || fit === null ? "" : `En conjunto explican el ${num(fit * 100, 0)}% de las diferencias.`}</p>
+      <p class="muted">${logistic ? `Qué hace más o menos probable responder «${esc(r.dependent_event)}» en lugar de «${esc(r.dependent_reference)}». ` : ""}Que haya relación no significa que una cosa cause la otra.</p>
+      <div class="scroll"><table><tr><th></th><th>Coeficiente</th>${logistic ? "<th>Odds ratio</th>" : ""}<th>Error típico</th><th>p</th></tr>${rows.join("")}<tr class="group"><td colspan="5"></td></tr>${constant ? row("Constante", constant) : ""}</table></div>
+      <p class="muted small">Regresión ${logistic ? "logística" : "lineal"} con ${people(r.n)} que responden a todo. ${logistic ? `Pseudo R² de McFadden = ${num(fit, 3)}` : `R² = ${num(fit, 3)}; R² ajustado = ${num(r.r_squared_adj, 3)}; F = ${num(r.f_statistic, 2)} (${pText(r.f_p_value)})`}. En negrita, p < 0,05.</p>`;
+  }
+
+  // ---------- Pintar la pantalla ----------
+
+  function renderList() {
+    const list = $("list");
+    if (!list) return;
+    const items = visibleItems();
+    const counts = new Map();
+    items.forEach((i) => counts.set(i.label, (counts.get(i.label) || 0) + 1));
+    list.innerHTML = items.length
+      ? items.map((i) => `<button class="item ${i.id === state.id && state.mode !== "set" ? "on" : ""}" data-id="${esc(i.id)}" title="${esc(i.label)}"><span class="clamp">${esc(i.label)}</span>${counts.get(i.label) > 1 && i.name ? `<small>${esc(i.name)}</small>` : ""}</button>`).join("")
+      : `<p class="muted small" style="padding:0 12px">${state.showHidden ? "No hay preguntas ocultas." : "Ninguna pregunta coincide."}</p>`;
+  }
+
+  function renderMain() {
+    const main = $("content");
+    if (!main) return;
+    main.innerHTML = `<div class="page">${{ view: viewQuestion, edit: viewEdit, cuts: viewCuts, set: viewSet }[state.mode]()}</div>`;
+    main.scrollTop = 0;
+    main.querySelector("form input")?.focus();
+  }
+
+  function renderHeader() {
+    const d = state.data;
+    $("nav").hidden = $("otherBtn").hidden = !d;
+    $("undoBtn").hidden = !d?.can_undo;
+    $("fileInfo").textContent = d ? `${d.filename} · ${people(d.n_rows)}` : "";
+    if (d) $("nav").querySelector('[data-go="notices"]').textContent = d.notices.length ? `Avisos (${d.notices.length})` : "Avisos";
+    $("nav").querySelectorAll("button").forEach((b) => {
+      b.classList.toggle("on", b.dataset.go === state.page);
+      if (b.dataset.go === state.page) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+    });
+  }
+
+  function render() {
+    closePopover();
+    renderHeader();
+    if (state.page === "start") {
+      root.innerHTML = `<div class="start"><h1>Mira qué dice tu encuesta</h1><p>Abre un archivo de Excel, SPSS o Stata, o arrástralo hasta aquí. Los datos no salen de tu ordenador.</p>
+        <button class="btn main" data-do="open">Elegir archivo</button><p class="small" id="startMsg" role="status"></p></div>`;
+    } else if (state.page === "questions") {
+      const hidden = state.data.variables.filter((v) => v.hidden).length;
+      if (!hidden) state.showHidden = false;
+      root.innerHTML = `<div class="app"><aside><input class="search" id="search" type="search" placeholder="Buscar pregunta" aria-label="Buscar pregunta" value="${esc(state.search)}"><div id="list"></div>
+        <div class="aside-foot"><button class="link" data-do="newSet">Unir varias preguntas en una</button>${hidden ? `<button class="link" data-do="toggleHidden">${state.showHidden ? "Volver a la lista" : `Ver ocultas (${hidden})`}</button>` : ""}</div></aside><main id="content"></main></div>`;
+      renderList();
+      renderMain();
+      $("list").querySelector(".on")?.scrollIntoView({ block: "nearest" });
+    } else if (state.page === "notices") {
+      root.innerHTML = viewNotices();
     } else {
-      const s = data.stats;
-      content.innerHTML = `
-        <div class="card">
-          <div class="var-card-header">
-            <h3>${varHeadingHtml(name, data.label)} <span class="badge badge--${data.role}">${data.role === "open" ? "abierta" : "categórica"}</span></h3>
-            ${actions}
-          </div>
-          <div class="stat-grid">
-            ${statTile("N", s.n)}
-            ${statTile("Perdidos", s.missing)}
-            ${statTile(data.role === "open" ? "Valores distintos" : "Categorías", s.n_unique)}
-            ${s.mean !== undefined ? `
-              ${statTile("Media", fmt(s.mean))}
-              ${statTile("Desv. típica", fmt(s.sd))}
-              ${statTile("Mediana", fmt(s.median))}` : ""}
-          </div>
-          ${s.mean !== undefined ? `<p class="modal-hint" style="margin-top:12px">La media solo tiene sentido si los valores forman una escala, no si son códigos de categorías.</p>` : ""}
-          ${data.role === "open" ? `<p class="modal-hint" style="margin-top:12px">Variable abierta (texto, fecha o identificador): casi cada caso tiene un valor distinto. Recodifícala para usarla en cruces y modelos.</p>` : ""}
-        </div>
-        <div class="card">
-          <h3>Frecuencias</h3>
-          ${data.role === "open" ? "" : '<div id="freqChart" class="chart chart--horizontal"></div>'}
-          <table style="margin-top:20px">
-            <thead><tr><th>Categoría</th><th>N</th><th>%</th></tr></thead>
-            <tbody>
-              ${data.frequencies.map((f) => `<tr><td>${escapeHtml(f.label)}</td><td>${f.count}</td><td>${fmt(f.pct, 1)}%</td></tr>`).join("")}
-            </tbody>
-          </table>
-        </div>
-      `;
-      if (data.role !== "open") renderFrequencyChart(el("freqChart"), data.frequencies);
-    }
-
-    content.querySelector('[data-action="rename"]').addEventListener("click", () => openRenameModal(name));
-    content.querySelector('[data-action="recode"]').addEventListener("click", () => openRecodeModal(name, data));
-    const relabelBtn = content.querySelector('[data-action="relabel"]');
-    if (relabelBtn) relabelBtn.addEventListener("click", () => openRelabelModal(name, data));
-  }
-
-  function statTile(label, value) {
-    return `<div class="stat-tile"><span class="stat-tile__label">${label}</span><span class="stat-tile__value">${value}</span></div>`;
-  }
-
-  function renderHistogram(container, hist) {
-    if (!hist.counts.length) { container.innerHTML = `<div class="empty-state">Sin datos suficientes.</div>`; return; }
-    const max = Math.max(...hist.counts, 1);
-    container.innerHTML = "";
-    hist.counts.forEach((count, i) => {
-      const lo = hist.bin_edges[i];
-      const hi = hist.bin_edges[i + 1];
-      const col = document.createElement("div");
-      col.className = "bar-col";
-      const heightPct = (count / max) * 100;
-      col.innerHTML = `
-        <div class="bar-col__shape" style="height:${heightPct}%"></div>
-        <span class="bar-col__label">${fmt(lo, 1)}–${fmt(hi, 1)}</span>
-      `;
-      const shape = col.querySelector(".bar-col__shape");
-      shape.addEventListener("mouseenter", (e) => showTooltip(e, `${count} casos`));
-      shape.addEventListener("mousemove", moveTooltip);
-      shape.addEventListener("mouseleave", hideTooltip);
-      container.appendChild(col);
-    });
-  }
-
-  function renderFrequencyChart(container, frequencies) {
-    if (!frequencies.length) { container.innerHTML = `<div class="empty-state">Sin datos.</div>`; return; }
-    const max = Math.max(...frequencies.map((f) => f.count), 1);
-    let top = frequencies;
-    if (frequencies.length > 15) {
-      const topLabels = new Set(
-        [...frequencies].sort((a, b) => b.count - a.count).slice(0, 15).map((f) => f.label)
-      );
-      top = frequencies.filter((f) => topLabels.has(f.label));
-    }
-    container.innerHTML = "";
-    top.forEach((f) => {
-      const row = document.createElement("div");
-      row.className = "hbar-row";
-      const widthPct = (f.count / max) * 100;
-      row.innerHTML = `
-        <span class="hbar-row__label" title="${escapeHtml(f.label)}">${escapeHtml(f.label)}</span>
-        <div class="hbar-row__track"><div class="hbar-row__fill" style="width:${widthPct}%"></div></div>
-        <span class="hbar-row__value">${f.count} (${fmt(f.pct, 1)}%)</span>
-      `;
-      const fill = row.querySelector(".hbar-row__fill");
-      fill.addEventListener("mouseenter", (e) => showTooltip(e, `${escapeHtml(f.label)}: ${f.count} (${fmt(f.pct, 1)}%)`));
-      fill.addEventListener("mousemove", moveTooltip);
-      fill.addEventListener("mouseleave", hideTooltip);
-      container.appendChild(row);
-    });
-    if (frequencies.length > 15) {
-      const note = document.createElement("div");
-      note.className = "text-secondary";
-      note.style.fontSize = "12px";
-      note.style.marginTop = "8px";
-      note.textContent = `Mostrando las 15 categorías con más casos de ${frequencies.length} (en su orden habitual).`;
-      container.appendChild(note);
+      root.innerHTML = viewRelations();
+      fillReferences();
+      runModel();
     }
   }
 
-  // ---------- Rename / relabel / recode modals ----------
-  function openRenameModal(name) {
-    openModal(`
-      <div class="modal-header"><h3>Renombrar variable</h3><button class="modal-close" aria-label="Cerrar">&times;</button></div>
-      <div class="modal-body">
-        <label class="field"><span>Nuevo nombre</span><input id="renameInput" type="text" value="${escapeHtml(name)}"></label>
-        <div id="modalError" class="modal-error" hidden></div>
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn--ghost modal-close">Cancelar</button>
-        <button id="renameSubmit" class="btn btn--primary">Guardar</button>
-      </div>
-    `);
-    const input = el("renameInput");
+  let questionToken = 0;
+  async function load() {
+    const token = ++questionToken;
+    state.error = null;
+    if (state.id) {
+      try {
+        const q = await call(`question${query({ id: state.id, by: state.by })}`);
+        if (token !== questionToken) return false;
+        state.question = q;
+      } catch (err) {
+        if (token !== questionToken) return false;
+        const message = err.message;
+        // Si lo que falla es la comparación, la pregunta se sigue mostrando.
+        const alone = state.by ? await call(`question${query({ id: state.id })}`).catch(() => null) : null;
+        if (token !== questionToken) return false;
+        state.question = alone;
+        state.error = message;
+      }
+    }
+    return true;
+  }
+
+  async function show(id, by = state.by) {
+    state.id = id;
+    state.by = by === id ? null : by;
+    state.mode = "view";
+    if (state.page !== "questions") {
+      state.page = "questions";
+      state.question = null;
+    }
+    if ((await load()) && state.page === "questions") {
+      if ($("content")) { renderList(); renderMain(); } else render();
+    }
+  }
+
+  /** Aplica el estado que devuelve el servidor tras un cambio y corrige lo que haya dejado de existir. */
+  async function apply(data, id) {
+    state.data = { ...data };
+    const exists = (x) => x && (x.startsWith("mr:") ? data.mrsets.some((m) => `mr:${m.id}` === x) : Boolean(variable(x)));
+    if (id) state.id = id;
+    if (!exists(state.id)) state.id = visibleItems()[0]?.id ?? data.variables[0].name;
+    if (state.by === state.id || !groupable().some((v) => v.name === state.by)) state.by = null;
+    const m = state.model;
+    if (!dependents().some((v) => v.name === m.dependent)) m.dependent = null;
+    m.independents = m.independents.filter((v) => v !== m.dependent && predictors().some((x) => x.name === v));
+    m.references = {};
+    state.mode = "view";
+    await load();
+    render();
+  }
+
+  // ---------- Selector con buscador ----------
+
+  let onPick = null;
+  let popoverAnchor = null;
+  function closePopover() {
+    $("popover").hidden = true;
+    onPick = null;
+  }
+  function placePopover(anchor) {
+    const pop = $("popover");
+    pop.hidden = false;
+    popoverAnchor = anchor;
+    const a = anchor.getBoundingClientRect();
+    const p = pop.getBoundingClientRect();
+    pop.style.left = `${Math.max(12, Math.min(a.left, innerWidth - p.width - 12))}px`;
+    const below = a.bottom + 6;
+    pop.style.top = `${below + p.height > innerHeight - 12 ? Math.max(12, Math.min(a.top - p.height - 6, innerHeight - p.height - 12)) : below}px`;
+  }
+  function openPicker(anchor, vars, callback) {
+    const pop = $("popover");
+    pop.className = "popover";
+    const options = (q) => {
+      const found = vars.filter((v) => `${v.label} ${v.name}`.toLowerCase().includes(q.toLowerCase()));
+      return found.length ? found.map((v) => `<button class="item" data-pick="${esc(v.name)}"><span class="clamp">${esc(v.label)}</span>${v.label !== v.name ? `<small>${esc(v.name)}</small>` : ""}</button>`).join("") : '<p class="muted small" style="padding:0 12px">Ninguna pregunta coincide.</p>';
+    };
+    pop.innerHTML = `<input class="search" type="search" placeholder="Buscar pregunta" aria-label="Buscar pregunta"><div class="options">${options("")}</div>`;
+    placePopover(anchor);
+    const input = pop.querySelector("input");
+    input.addEventListener("input", () => { pop.querySelector(".options").innerHTML = options(input.value.trim()); });
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); pop.querySelector("[data-pick]")?.click(); } });
     input.focus();
-    input.select();
+    onPick = callback;
+  }
+  $("popover").addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const focusable = [...$("popover").querySelectorAll("input, button")];
+    const next = focusable[focusable.indexOf(document.activeElement) + (e.key === "ArrowDown" ? 1 : -1)];
+    if (next) { e.preventDefault(); next.focus(); }
+  });
 
-    el("renameSubmit").addEventListener("click", async () => {
-      const newName = input.value.trim();
-      if (!newName) return showModalError("El nombre no puede estar vacío.");
-      try {
-        const data = await postJson(`/api/variables/${state.sessionId}/${encodeURIComponent(name)}/rename`, { new_name: newName });
-        state.variables = data.variables;
-        state.activeVar = data.new_name;
-        closeModal();
-        renderVarList(el("varSearch").value);
-        populateCrossSelects();
-        populateRegressionDependent();
-        selectVariable(data.new_name);
-      } catch (err) {
-        showModalError(err.message);
+  const dependents = () => state.data.variables.filter((v) => !v.hidden && v.role !== "open" && (v.is_scale || v.n_unique === 2));
+  const predictors = () => state.data.variables.filter((v) => !v.hidden && v.role !== "open" && v.n_unique > 1);
+
+  // ---------- Mensajes y descargas ----------
+
+  let toastTimer;
+  function toast(message, undoable = true) {
+    $("toast").firstChild.textContent = message;
+    $("toast").querySelector("button").hidden = !undoable;
+    $("toast").hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { $("toast").hidden = true; }, 7000);
+  }
+
+  const fileName = () => state.question.label.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\w]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60) || "pregunta";
+  function saveAs(url, name) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+  }
+
+  /** Dibuja el gráfico que se ve en pantalla, con título, para pegarlo en un informe. */
+  function drawImage() {
+    const q = state.question;
+    const c = q.comparison;
+    const W = 1000, pad = 40, labelW = 250, ratio = 2;
+    const canvas = document.createElement("canvas");
+    const g = canvas.getContext("2d");
+    const font = (size, weight = 400) => { g.font = `${weight} ${size}px system-ui, sans-serif`; };
+    const wrap = (text, width, max) => {
+      const lines = [""];
+      String(text).split(/\s+/).forEach((word) => {
+        const line = lines[lines.length - 1];
+        if (line && g.measureText(`${line} ${word}`).width > width) lines.push(word);
+        else lines[lines.length - 1] = line ? `${line} ${word}` : word;
+      });
+      if (lines.length > max) { lines.length = max; lines[max - 1] += "…"; }
+      return lines.map((l) => { while (g.measureText(l).width > width) l = `${l.slice(0, -2)}…`; return l; });
+    };
+    const text = (t, x, y, align = "left", color = "#17181a") => { g.textAlign = align; g.fillStyle = color; g.fillText(t, x, y); };
+
+    const paint = (draw) => {
+      let y = pad + 24;
+      font(26, 650);
+      wrap(q.label, W - pad * 2, 4).forEach((l) => { if (draw) text(l, pad, y); y += 33; });
+      font(16);
+      const answered = q.kind === "multi" ? q.n_cases : q.stats.n - q.stats.missing;
+      const base = c ? (q.kind === "multi" ? c.n_cases : q.kind === "numeric" ? c.groups.reduce((a, x) => a + x.n, 0) : c.total) : answered;
+      wrap(`${c && q.kind === "numeric" ? "Media de cada grupo · " : ""}${c ? `Según «${q.by_label}» · ` : ""}${people(base)}`, W - pad * 2, 2).forEach((l) => { if (draw) text(l, pad, y, "left", "#63666b"); y += 24; });
+      y += 18;
+      const bar = (label, share, value, h = 26) => {
+        font(16);
+        const lines = wrap(label, labelW - 20, 2);
+        const height = Math.max(h + 16, lines.length * 20 + 10);
+        if (draw) {
+          lines.forEach((l, i) => text(l, pad, y + height / 2 + 6 + (i - (lines.length - 1) / 2) * 20));
+          g.fillStyle = "#ffc62e";
+          const full = W - pad * 2 - labelW - 80;
+          g.fillRect(pad + labelW, y + (height - h) / 2, Math.max(2, share * full), h);
+          font(16, 650);
+          text(value, W - pad, y + height / 2 + 6, "right");
+        }
+        y += height;
+      };
+      if (c && q.kind === "multi") {
+        const max = Math.max(...c.groups.flatMap((x) => x.counts.map((n) => (x.n ? n / x.n : 0))), 0.01);
+        c.options.forEach((o, i) => {
+          font(16, 650);
+          y += 22;
+          if (draw) text(wrap(o, W - pad * 2, 1)[0], pad, y);
+          y += 4;
+          c.groups.forEach((x) => bar(x.label, x.n ? x.counts[i] / x.n / max : 0, pct(x.counts[i], x.n), 18));
+        });
+      } else if (c && q.kind === "numeric") {
+        const low = Math.min(0, ...c.groups.map((x) => x.mean));
+        const max = Math.max(...c.groups.map((x) => x.mean - low)) || 1;
+        c.groups.forEach((x) => bar(x.label, (x.mean - low) / max, num(x.mean)));
+      } else if (c) {
+        const colors = shades(c.row_labels.length);
+        let x = pad;
+        font(15);
+        c.row_labels.forEach((l, i) => {
+          const name = wrap(l, 400, 1)[0];
+          const w = g.measureText(name).width + 44;
+          if (x + w > W - pad && x > pad) { x = pad; y += 26; }
+          if (draw) { g.fillStyle = colors[i]; g.fillRect(x, y, 13, 13); text(name, x + 20, y + 12); }
+          x += w;
+        });
+        y += 36;
+        c.col_labels.forEach((l, j) => {
+          font(16);
+          if (draw) {
+            wrap(l, labelW - 20, 2).forEach((line, i, all) => text(line, pad, y + 28 + (i - (all.length - 1) / 2) * 20));
+            let left = pad + labelW;
+            const full = W - pad * 2 - labelW;
+            c.row_labels.forEach((_, i) => {
+              const w = (c.col_pct[i][j] / 100) * full;
+              g.fillStyle = colors[i];
+              g.fillRect(left, y, Math.max(0, w - 2), 44);
+              if (w > 44) text(`${num(c.col_pct[i][j], 0)}%`, left + w / 2, y + 28, "center");
+              left += w;
+            });
+          }
+          y += 56;
+        });
+      } else if (q.kind === "numeric") {
+        const max = Math.max(...q.bins.map((b) => b.count));
+        const w = (W - pad * 2) / q.bins.length;
+        if (draw) q.bins.forEach((b, i) => {
+          const h = (b.count / max) * 240;
+          g.fillStyle = "#ffc62e";
+          g.fillRect(pad + i * w + 4, y + 270 - h, w - 8, h);
+          font(15);
+          text(b.count || "", pad + i * w + w / 2, y + 262 - h, "center");
+          font(binLabel(b).length > 9 ? 12 : 15);
+          text(binLabel(b), pad + i * w + w / 2, y + 294, "center", "#63666b");
+        });
+        y += 305;
+      } else {
+        const rows = q.kind === "multi" ? q.categories : q.frequencies;
+        const max = Math.max(...rows.map((r) => r.count), 1);
+        rows.forEach((r) => bar(r.label, r.count / max, pct(r.count, answered)));
       }
+      return y + pad;
+    };
+    const height = paint(false);
+    canvas.width = W * ratio;
+    canvas.height = height * ratio;
+    g.scale(ratio, ratio);
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, W, height);
+    paint(true);
+    canvas.toBlob((blob) => {
+      if (!blob) return toast("El gráfico es demasiado largo para guardarlo como imagen.", false);
+      const url = URL.createObjectURL(blob);
+      saveAs(url, `${fileName()}.png`);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
     });
   }
 
-  function openRelabelModal(name, data) {
-    const rows = data.frequencies.map((f) => `
-      <div class="form-row">
-        <span class="form-row__label" title="${escapeHtml(f.label)}">${escapeHtml(f.label)}</span>
-        <input type="text" class="relabel-input" data-old="${escapeHtml(f.label)}" value="${escapeHtml(f.label)}">
-      </div>
-    `).join("");
+  function canDraw() {
+    const q = state.question;
+    if (state.error || q.kind === "open") return false;
+    if (q.comparison) return q.kind !== "categorical" || q.comparison.row_labels.length <= MAX_STACK;
+    return q.kind === "multi" ? q.n_responses > 0 : q.stats.n > q.stats.missing;
+  }
 
-    openModal(`
-      <div class="modal-header"><h3>Editar etiquetas — ${escapeHtml(name)}</h3><button class="modal-close" aria-label="Cerrar">&times;</button></div>
-      <div class="modal-body">
-        <p class="modal-hint">Cambia el texto de una o varias categorías. Si escribes la misma etiqueta en varias filas, se agrupan en una sola.</p>
-        ${rows}
-        <div id="modalError" class="modal-error" hidden></div>
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn--ghost modal-close">Cancelar</button>
-        <button id="relabelSubmit" class="btn btn--primary">Guardar</button>
-      </div>
-    `);
+  // ---------- Archivo ----------
 
-    el("relabelSubmit").addEventListener("click", async () => {
+  async function openFile(file) {
+    if (!file) return;
+    const msg = $("startMsg");
+    if (!/\.(xlsx|xls|dta|sav)$/i.test(file.name)) {
+      msg.className = "small error";
+      msg.textContent = "Ese tipo de archivo no se puede abrir. Usa Excel (.xlsx, .xls), SPSS (.sav) o Stata (.dta).";
+      return;
+    }
+    msg.className = "small";
+    msg.textContent = "Abriendo el archivo…";
+    const body = new FormData();
+    body.append("file", file);
+    try {
+      const data = await api("upload", body);
+      Object.assign(state, { sid: data.session_id, page: "questions", id: null, by: null, question: null, search: "", showHidden: false, model: { dependent: null, independents: [], references: {} } });
+      await apply(data);
+    } catch (err) {
+      msg.className = "small error";
+      msg.textContent = err.message;
+    }
+    $("file").value = "";
+  }
+
+  $("file").addEventListener("change", (e) => openFile(e.target.files[0]));
+  ["dragover", "drop", "dragleave"].forEach((type) => document.addEventListener(type, (e) => {
+    e.preventDefault();
+    const start = root.querySelector(".start");
+    start?.classList.toggle("dragging", type === "dragover");
+    if (type === "drop" && start) openFile(e.dataTransfer.files[0]);
+  }));
+
+  // ---------- Acciones ----------
+
+  async function change(promise, message, id) {
+    try {
+      const data = await promise;
+      await apply(data, id ?? data.id);
+      toast(message);
+      return true;
+    } catch (err) {
+      const box = root.querySelector("[data-error]");
+      if (box) { box.hidden = false; box.textContent = err.message; } else toast(err.message, false);
+      return false;
+    }
+  }
+
+  const setMode = (mode) => { state.mode = mode; renderList(); renderMain(); };
+
+  const actions = {
+    open: () => $("file").click(),
+    async other() {
+      if (state.data.can_undo && !confirm("Se perderán los cambios que has hecho en estos datos. ¿Abrir otro archivo?")) return;
+      call("", undefined, "DELETE").catch(() => {});
+      Object.assign(state, { sid: null, data: null, page: "start" });
+      $("toast").hidden = true;
+      render();
+    },
+    theme() { setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true); },
+    async undo() {
+      try {
+        await apply(await call("undo", {}));
+        toast("Cambio deshecho", false);
+      } catch (err) { toast(err.message, false); }
+    },
+    edit: () => setMode("edit"),
+    cuts: () => setMode("cuts"),
+    newSet: () => setMode("set"),
+    cancel: () => setMode("view"),
+    toggleHidden() { state.showHidden = !state.showHidden; state.search = ""; render(); },
+    hide() {
+      const items = visibleItems();
+      const i = items.findIndex((x) => x.id === state.id);
+      const next = items[i + 1] ?? items[i - 1];
+      change(call("hide", { vars: [state.id] }), "Pregunta oculta", next?.id);
+    },
+    unhide() { state.showHidden = false; change(call("hide", { vars: [state.id], hidden: false }), "La pregunta vuelve a la lista"); },
+    removeSet: () => change(call(`mrset${query({ id: state.id.slice(3) })}`, undefined, "DELETE"), "Preguntas separadas"),
+    pickBy: (b) => openPicker(b, groupable(state.id), (v) => show(state.id, v)),
+    clearBy: () => show(state.id, null),
+    swap: () => show(state.by, state.id),
+    download(b) {
+      const pop = $("popover");
+      pop.className = "popover menu";
+      pop.innerHTML = `${canDraw() ? '<button class="item" data-do="png">Gráfico (imagen)</button>' : ""}<button class="item" data-do="excel">Tabla (Excel)</button>`;
+      placePopover(b);
+      pop.querySelector("button").focus();
+    },
+    png() { closePopover(); drawImage(); },
+    excel() { closePopover(); saveAs(`/api/${state.sid}/excel${query({ id: state.id, by: state.error ? null : state.by })}`, `${fileName()}.xlsx`); },
+    pickDependent: (b) => openPicker(b, dependents(), (v) => {
+      state.model.dependent = v;
+      state.model.independents = state.model.independents.filter((x) => x !== v);
+      render();
+    }),
+    pickPredictor: (b) => openPicker(b, predictors().filter((v) => v.name !== state.model.dependent && !state.model.independents.includes(v.name)), (v) => {
+      state.model.independents.push(v);
+      render();
+    }),
+    removePredictor(b) {
+      const name = b.closest(".predictor").dataset.var;
+      state.model.independents = state.model.independents.filter((v) => v !== name);
+      delete state.model.references[name];
+      render();
+    },
+  };
+
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    const pop = $("popover");
+    if (!pop.hidden && !pop.contains(e.target)) {
+      const same = b && b === popoverAnchor;
+      closePopover();
+      if (same) return;
+    }
+    if (!b) return;
+    const d = b.dataset;
+    if (d.do) actions[d.do](b);
+    else if (d.go) { state.page = d.go; state.mode = "view"; render(); }
+    else if (d.id) show(d.id);
+    else if (d.pick) { const callback = onPick; closePopover(); callback(d.pick); }
+    else if (d.notice) {
+      const section = b.closest(".notice");
+      const n = state.data.notices.find((x) => x.kind === section.dataset.kind);
+      const boxes = [...section.querySelectorAll("input")];
+      const vars = boxes.length ? boxes.filter((i) => i.checked).map((i) => i.value) : n.items.map((i) => i.var);
+      if (n.kind !== "duplicates" && !vars.length) return toast("Elige al menos una pregunta.", false);
+      change(call("notice", { kind: n.kind, vars, action: d.notice }), d.notice === "apply" ? NOTICES[n.kind](n)[3] : "Aviso descartado");
+    }
+  });
+
+  document.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const f = form.elements;
+    const button = form.querySelector(".main");
+    const error = form.querySelector("[data-error]");
+    error.hidden = true;
+    let request, message;
+    if (form.dataset.form === "edit") {
       const mapping = {};
-      modalBody.querySelectorAll(".relabel-input").forEach((input) => {
-        const oldLabel = input.dataset.old;
-        const newLabel = input.value.trim();
-        if (newLabel && newLabel !== oldLabel) mapping[oldLabel] = newLabel;
-      });
-      if (!Object.keys(mapping).length) { closeModal(); return; }
-      try {
-        const resData = await postJson(`/api/variables/${state.sessionId}/${encodeURIComponent(name)}/relabel`, { mapping });
-        state.variables = resData.variables;
-        state.activeVarData = resData.detail;
-        closeModal();
-        renderVarList(el("varSearch").value);
-        populateCrossSelects();
-        populateRegressionDependent();
-        renderDescribe(name, resData.detail);
-      } catch (err) {
-        showModalError(err.message);
+      const missing = [...form.querySelectorAll("[data-missing]:checked")].map((i) => i.dataset.missing);
+      form.querySelectorAll("[data-value]").forEach((i) => { if (!missing.includes(i.dataset.value)) mapping[i.dataset.value] = i.value; });
+      if (f.codes?.value.trim()) {
+        const codes = parseNumbers(f.codes.value);
+        if (!codes) { error.hidden = false; error.textContent = "Escribe solo números, separados por punto y coma."; return; }
+        missing.push(...codes.map(String));
       }
-    });
-  }
-
-  function openRecodeModal(name, data) {
-    const role = data.role;
-    let bodyHtml;
-
-    if (role === "numeric") {
-      bodyHtml = `
-        <label class="field"><span>Nombre de la nueva variable</span><input id="recodeNewVar" type="text" value="${escapeHtml(name)}_rec"></label>
-        <p class="modal-hint" style="margin-top:14px">Define rangos (mín–máx) y una etiqueta para cada uno. Se evalúan en orden; deja un límite vacío para "sin tope".</p>
-        <div id="recodeRules" class="recode-rules"></div>
-        <button id="addRuleBtn" class="btn btn--ghost btn--sm" type="button">+ Añadir rango</button>
-        <label class="field" style="margin-top:14px"><span>Etiqueta para valores fuera de los rangos (opcional)</span><input id="recodeOther" type="text" placeholder="p. ej. Otros"></label>
-      `;
+      const asNew = Boolean(f.as_new?.checked);
+      const name = asNew && f.name.value.trim() === state.id ? freeName(`${state.id}_nueva`) : f.name.value;
+      request = () => call("edit", { var: state.id, label: f.label.value, name, mapping, missing, as_new: asNew });
+      message = asNew ? "Pregunta nueva creada" : "Cambios guardados";
+    } else if (form.dataset.form === "cuts") {
+      const labels = [...form.querySelectorAll("[data-group]")].map((i) => i.value);
+      request = () => call("cuts", { var: state.id, cuts: JSON.parse($("groups").dataset.cuts), labels, name: f.name.value, label: f.label.value });
+      message = "Pregunta nueva creada";
     } else {
-      const rows = data.frequencies.map((f) => `
-        <div class="form-row">
-          <span class="form-row__label" title="${escapeHtml(f.label)}">${escapeHtml(f.label)} <span class="text-secondary" style="font-size:11px">(${f.count})</span></span>
-          <input type="text" class="recode-cat-input" data-value="${escapeHtml(f.label)}" value="${escapeHtml(f.label)}">
-        </div>
-      `).join("");
-      bodyHtml = `
-        <label class="field"><span>Nombre de la nueva variable</span><input id="recodeNewVar" type="text" value="${escapeHtml(name)}_rec"></label>
-        <p class="modal-hint" style="margin-top:14px">Escribe la misma etiqueta en varias categorías para agruparlas en una nueva.</p>
-        ${rows}
-      `;
+      const variables = [...form.querySelectorAll('[name="vars"]:checked')].map((i) => i.value);
+      request = () => call("mrset", { label: f.label.value, type: f.type.value, variables, dichotomy_value: f.value.value });
+      message = "Preguntas unidas";
     }
-
-    openModal(`
-      <div class="modal-header"><h3>Recodificar — ${escapeHtml(name)}</h3><button class="modal-close" aria-label="Cerrar">&times;</button></div>
-      <div class="modal-body">${bodyHtml}<div id="modalError" class="modal-error" hidden></div></div>
-      <div class="modal-footer">
-        <button class="btn btn--ghost modal-close">Cancelar</button>
-        <button id="recodeSubmit" class="btn btn--primary">Crear variable</button>
-      </div>
-    `);
-
-    if (role === "numeric") {
-      const rulesContainer = el("recodeRules");
-
-      function addRuleRow(minVal, maxVal, label) {
-        const row = document.createElement("div");
-        row.className = "recode-rule-row";
-        row.innerHTML = `
-          <input type="number" class="rule-min" placeholder="Mín." value="${minVal ?? ""}">
-          <span class="text-secondary">–</span>
-          <input type="number" class="rule-max" placeholder="Máx." value="${maxVal ?? ""}">
-          <input type="text" class="rule-label" placeholder="Etiqueta" value="${escapeHtml(label ?? "")}">
-          <button type="button" class="btn btn--icon btn--sm remove-rule" aria-label="Eliminar rango">&times;</button>
-        `;
-        row.querySelector(".remove-rule").addEventListener("click", () => row.remove());
-        rulesContainer.appendChild(row);
-      }
-      addRuleRow();
-      addRuleRow();
-      el("addRuleBtn").addEventListener("click", () => addRuleRow());
-
-      el("recodeSubmit").addEventListener("click", async () => {
-        const newVar = el("recodeNewVar").value.trim();
-        const otherLabel = el("recodeOther").value.trim() || null;
-        const rules = [];
-        let error = null;
-
-        rulesContainer.querySelectorAll(".recode-rule-row").forEach((row) => {
-          const minStr = row.querySelector(".rule-min").value;
-          const maxStr = row.querySelector(".rule-max").value;
-          const label = row.querySelector(".rule-label").value.trim();
-          if (!label) { error = "Cada rango necesita una etiqueta."; return; }
-          rules.push({ min: minStr === "" ? null : Number(minStr), max: maxStr === "" ? null : Number(maxStr), label });
-        });
-
-        if (error) return showModalError(error);
-        if (!rules.length) return showModalError("Añade al menos un rango.");
-        if (!newVar) return showModalError("Indica un nombre para la nueva variable.");
-
-        try {
-          const resData = await postJson(`/api/recode/${state.sessionId}/numeric`, {
-            source_var: name, new_var: newVar, rules, other_label: otherLabel,
-          });
-          state.variables = resData.variables;
-          closeModal();
-          renderVarList(el("varSearch").value);
-          populateCrossSelects();
-          populateRegressionDependent();
-          selectVariable(resData.new_var);
-        } catch (err) {
-          showModalError(err.message);
-        }
-      });
-    } else {
-      el("recodeSubmit").addEventListener("click", async () => {
-        const newVar = el("recodeNewVar").value.trim();
-        if (!newVar) return showModalError("Indica un nombre para la nueva variable.");
-
-        const groups = {};
-        modalBody.querySelectorAll(".recode-cat-input").forEach((input) => {
-          const originalValue = input.dataset.value;
-          const label = input.value.trim() || originalValue;
-          if (!groups[label]) groups[label] = [];
-          groups[label].push(originalValue);
-        });
-        const rules = Object.entries(groups).map(([label, values]) => ({ label, values }));
-
-        try {
-          const resData = await postJson(`/api/recode/${state.sessionId}/categorical`, {
-            source_var: name, new_var: newVar, rules, other_label: null,
-          });
-          state.variables = resData.variables;
-          closeModal();
-          renderVarList(el("varSearch").value);
-          populateCrossSelects();
-          populateRegressionDependent();
-          selectVariable(resData.new_var);
-        } catch (err) {
-          showModalError(err.message);
-        }
-      });
-    }
-  }
-
-  // ---------- Tabs ----------
-  const TAB_PANELS = { describe: "tabDescribe", crosstab: "tabCrosstab", mrset: "tabMrset", regression: "tabRegression" };
-  document.querySelectorAll(".tab").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((t) => t.classList.remove("is-active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("is-active"));
-      tab.classList.add("is-active");
-      el(TAB_PANELS[tab.dataset.tab]).classList.add("is-active");
-    });
+    button.disabled = true;
+    if (!(await change(request(), message))) button.disabled = false;
   });
 
-  // ---------- Crosstab ----------
-  function populateCrossSelects() {
-    const categorical = state.variables.filter((v) => v.role === "categorical");
-    const options = categorical.map((v) => `<option value="${escapeHtml(v.name)}">${escapeHtml(v.name)}</option>`).join("");
-    const prevVar1 = el("crossVar1").value;
-    const prevVar2 = el("crossVar2").value;
-    el("crossVar1").innerHTML = options;
-    el("crossVar2").innerHTML = options;
-    if (categorical.some((v) => v.name === prevVar1)) el("crossVar1").value = prevVar1;
-    if (categorical.some((v) => v.name === prevVar2)) el("crossVar2").value = prevVar2;
-    else if (categorical.length > 1) el("crossVar2").selectedIndex = 1;
-  }
-
-  el("crossSwapBtn").addEventListener("click", () => {
-    const v1 = el("crossVar1");
-    const v2 = el("crossVar2");
-    const tmp = v1.value;
-    v1.value = v2.value;
-    v2.value = tmp;
-    if (state.crosstabData) el("crossBtn").click();
-  });
-
-  el("crossBtn").addEventListener("click", async () => {
-    const var1 = el("crossVar1").value;
-    const var2 = el("crossVar2").value;
-    if (!var1 || !var2) return;
-    if (var1 === var2) {
-      renderCrosstabError("Elige dos variables distintas.");
-      return;
-    }
-    const content = el("crosstabContent");
-    el("crosstabEmpty").hidden = true;
-    content.hidden = false;
-    content.innerHTML = `<div class="empty-state">Calculando…</div>`;
-    try {
-      const res = await fetch(`/api/crosstab/${state.sessionId}?var1=${encodeURIComponent(var1)}&var2=${encodeURIComponent(var2)}`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Error al calcular la tabla cruzada.");
-      renderCrosstab(data);
-    } catch (err) {
-      renderCrosstabError(err.message);
+  let cutsTimer;
+  document.addEventListener("input", (e) => {
+    const t = e.target;
+    if (t.id === "search") { state.search = t.value; renderList(); }
+    else if (t.name === "cuts") { clearTimeout(cutsTimer); t.form.querySelector(".main").disabled = true; cutsTimer = setTimeout(() => previewCuts(t.form), 250); }
+    else if (t.dataset.filter !== undefined) {
+      const q = t.value.trim().toLowerCase();
+      t.parentElement.querySelectorAll(".choices label").forEach((l) => { l.hidden = !l.textContent.toLowerCase().includes(q); });
     }
   });
-
-  function renderCrosstabError(message) {
-    const content = el("crosstabContent");
-    el("crosstabEmpty").hidden = true;
-    content.hidden = false;
-    content.innerHTML = `<div class="empty-state">${escapeHtml(message)}</div>`;
-  }
-
-  function renderCrosstab(data) {
-    state.crosstabData = data;
-    const content = el("crosstabContent");
-    const chi2 = data.chi2;
-    const verdictClass = chi2.significant_at_05 ? "chi2-verdict--sig" : "chi2-verdict--nonsig";
-    const verdictText = chi2.significant_at_05
-      ? "Asociación significativa (p < 0.05)"
-      : "Sin evidencia de asociación (p ≥ 0.05)";
-
-    content.innerHTML = `
-      <div class="card">
-        <div class="crosstab-table-header">
-          <h3>Tabla de contingencia: ${varHeadingHtml(data.var1, data.var1_label)} × ${varHeadingHtml(data.var2, data.var2_label)}</h3>
-          <div class="segmented" id="crosstabModeToggle" role="group" aria-label="Frecuencia o porcentaje">
-            <button type="button" class="segmented__btn" data-mode="count">Frecuencia</button>
-            <button type="button" class="segmented__btn" data-mode="colpct">% columna</button>
-          </div>
-        </div>
-        <div id="crosstabTableWrap" style="overflow-x:auto"></div>
-      </div>
-      <div class="card">
-        <h3>Test de chi-cuadrado</h3>
-        <div class="chi2-panel">
-          <span class="chi2-verdict ${verdictClass}">${verdictText}</span>
-          <div class="stat-grid" style="flex:1">
-            ${statTile("χ²", fmt(chi2.statistic))}
-            ${statTile("gl", chi2.dof)}
-            ${statTile("p-valor", fmtP(chi2.p_value))}
-            ${statTile("V de Cramér", fmt(data.cramers_v, 3))}
-          </div>
-        </div>
-        ${data.low_expected_warning ? `<p class="warning-note">Algunas celdas tienen una frecuencia esperada &lt; 5: el test de chi-cuadrado puede no ser fiable con esta tabla.</p>` : ""}
-      </div>
-      <div class="card">
-        <h3>Gráfico de barras agrupadas</h3>
-        <div id="crossChart"></div>
-      </div>
-    `;
-
-    const toggle = el("crosstabModeToggle");
-    toggle.querySelectorAll(".segmented__btn").forEach((btn) => {
-      btn.classList.toggle("is-active", btn.dataset.mode === state.crosstabMode);
-      btn.addEventListener("click", () => {
-        state.crosstabMode = btn.dataset.mode;
-        toggle.querySelectorAll(".segmented__btn").forEach((b) => b.classList.toggle("is-active", b === btn));
-        renderCrosstabTable();
-      });
-    });
-    renderCrosstabTable();
-    renderGroupedChart(el("crossChart"), data);
-  }
-
-  function renderCrosstabTable() {
-    const data = state.crosstabData;
-    const wrap = el("crosstabTableWrap");
-    const isPct = state.crosstabMode === "colpct";
-
-    let tableRows = "";
-    data.row_labels.forEach((rowLabel, i) => {
-      const cells = data.table[i]
-        .map((v, j) => (isPct ? `<td>${fmt(data.col_pct[i][j], 1)}%</td>` : `<td>${v}</td>`))
-        .join("");
-      tableRows += `<tr><td>${escapeHtml(rowLabel)}</td>${cells}<td>${data.row_totals[i]}</td></tr>`;
-    });
-    const colTotalsCells = data.col_totals.map((v) => (isPct ? `<td>100,0%</td>` : `<td>${v}</td>`)).join("");
-
-    wrap.innerHTML = `
-      <table>
-        <thead>
-          <tr><th></th>${data.col_labels.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}<th>Total</th></tr>
-        </thead>
-        <tbody>${tableRows}</tbody>
-        <tfoot>
-          <tr><td>Total</td>${colTotalsCells}<td>${data.total}</td></tr>
-        </tfoot>
-      </table>
-      ${isPct ? `<p class="modal-hint" style="margin-top:10px">Porcentaje sobre el total de cada columna (variable independiente). La columna "Total" sigue mostrando el recuento (N).</p>` : ""}
-    `;
-  }
-
-  function renderGroupedChart(container, data) {
-    const MAX_SERIES = 8;
-    let colLabels = data.col_labels;
-    let table = data.table;
-
-    if (colLabels.length > MAX_SERIES) {
-      const kept = MAX_SERIES - 1;
-      const newTable = table.map((row) => {
-        const keptVals = row.slice(0, kept);
-        const otherSum = row.slice(kept).reduce((a, b) => a + b, 0);
-        return [...keptVals, otherSum];
-      });
-      colLabels = [...colLabels.slice(0, kept), "Otros"];
-      table = newTable;
-    }
-
-    const max = Math.max(...table.flat(), 1);
-    const wrap = document.createElement("div");
-    wrap.className = "grouped-chart-wrap";
-    const chart = document.createElement("div");
-    chart.className = "grouped-chart";
-
-    data.row_labels.forEach((rowLabel, i) => {
-      const group = document.createElement("div");
-      group.className = "grouped-chart__group";
-      table[i].forEach((value, j) => {
-        const bar = document.createElement("div");
-        bar.className = "grouped-chart__bar";
-        bar.style.height = `${(value / max) * 100}%`;
-        bar.style.background = SERIES_COLORS[j % SERIES_COLORS.length];
-        bar.addEventListener("mouseenter", (e) => showTooltip(e, `${escapeHtml(rowLabel)} · ${escapeHtml(colLabels[j])}: ${value}`));
-        bar.addEventListener("mousemove", moveTooltip);
-        bar.addEventListener("mouseleave", hideTooltip);
-        group.appendChild(bar);
-      });
-      chart.appendChild(group);
-    });
-
-    const labels = document.createElement("div");
-    labels.className = "grouped-chart-labels";
-    data.row_labels.forEach((rowLabel) => {
-      const span = document.createElement("span");
-      span.textContent = rowLabel;
-      span.title = rowLabel;
-      labels.appendChild(span);
-    });
-
-    const legend = document.createElement("div");
-    legend.className = "legend";
-    colLabels.forEach((label, j) => {
-      const item = document.createElement("span");
-      item.className = "legend__item";
-      item.innerHTML = `<span class="legend__swatch" style="background:${SERIES_COLORS[j % SERIES_COLORS.length]}"></span>${escapeHtml(label)}`;
-      legend.appendChild(item);
-    });
-
-    wrap.appendChild(chart);
-    wrap.appendChild(labels);
-    container.innerHTML = "";
-    container.appendChild(wrap);
-    container.appendChild(legend);
-  }
-
-  // ---------- Multiple response sets ----------
-  el("createMrsetBtn").addEventListener("click", openCreateMrsetModal);
-
-  function renderMrsetList() {
-    const list = el("mrsetList");
-    if (!state.mrsets.length) {
-      list.innerHTML = `<div class="empty-state" style="padding:20px 0;font-size:13px">Aún no hay conjuntos.</div>`;
-      return;
-    }
-    list.innerHTML = "";
-    state.mrsets.forEach((m) => {
-      const item = document.createElement("div");
-      item.className = "var-item" + (state.activeMrset === m.name ? " is-active" : "");
-      item.innerHTML = `
-        <div style="min-width:0">
-          <div class="var-item__name">${escapeHtml(m.label || m.name)}</div>
-          <div class="var-item__meta">${m.variables.length} variables · ${m.type === "dichotomy" ? "dicotomías" : "categorías"}</div>
-        </div>
-        <button class="btn btn--icon btn--sm mrset-delete" aria-label="Eliminar conjunto" title="Eliminar">&times;</button>
-      `;
-      item.addEventListener("click", (e) => {
-        if (e.target.closest(".mrset-delete")) return;
-        selectMrset(m.name);
-      });
-      item.querySelector(".mrset-delete").addEventListener("click", async (e) => {
-        e.stopPropagation();
-        await fetch(`/api/mrsets/${state.sessionId}/${encodeURIComponent(m.name)}`, { method: "DELETE" });
-        state.mrsets = state.mrsets.filter((x) => x.name !== m.name);
-        if (state.activeMrset === m.name) {
-          state.activeMrset = null;
-          el("mrsetEmpty").hidden = false;
-          el("mrsetContent").hidden = true;
-        }
-        renderMrsetList();
-      });
-      list.appendChild(item);
-    });
-  }
-
-  async function selectMrset(name) {
-    state.activeMrset = name;
-    renderMrsetList();
-    el("mrsetEmpty").hidden = true;
-    const content = el("mrsetContent");
-    content.hidden = false;
-    content.innerHTML = `<div class="empty-state">Cargando…</div>`;
-    try {
-      const res = await fetch(`/api/mrsets/${state.sessionId}/${encodeURIComponent(name)}/summary`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Error al calcular el resumen.");
-      renderMrsetSummary(name, data);
-    } catch (err) {
-      content.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
-    }
-  }
-
-  function renderMrsetSummary(name, data) {
-    const content = el("mrsetContent");
-    const mrset = state.mrsets.find((m) => m.name === name);
-    content.innerHTML = `
-      <div class="card">
-        <h3>${escapeHtml(mrset ? (mrset.label || mrset.name) : name)}</h3>
-        <div class="stat-grid">
-          ${statTile("Respuestas", data.n_responses)}
-          ${statTile("Casos", data.n_cases)}
-          ${statTile("Categorías", data.categories.length)}
-        </div>
-        ${data.warning ? `<p class="warning-note">${escapeHtml(data.warning)}</p>` : ""}
-      </div>
-      <div class="card">
-        <h3>Frecuencias</h3>
-        <div id="mrsetChart" class="chart chart--horizontal"></div>
-        <table style="margin-top:20px">
-          <thead><tr><th>Categoría</th><th>N</th><th>% respuestas</th><th>% casos</th></tr></thead>
-          <tbody>
-            ${data.categories.map((c) => `<tr><td>${escapeHtml(c.label)}</td><td>${c.count}</td><td>${fmt(c.pct_responses, 1)}%</td><td>${fmt(c.pct_cases, 1)}%</td></tr>`).join("")}
-          </tbody>
-        </table>
-        <p class="modal-hint" style="margin-top:14px">% de respuestas: sobre el total de selecciones. % de casos: sobre los encuestados que respondieron al menos una opción del conjunto.</p>
-      </div>
-    `;
-    renderMrsetChart(el("mrsetChart"), data.categories);
-  }
-
-  function renderMrsetChart(container, categories) {
-    if (!categories.length) { container.innerHTML = `<div class="empty-state">Sin datos.</div>`; return; }
-    const max = Math.max(...categories.map((c) => c.count), 1);
-    container.innerHTML = "";
-    categories.forEach((c) => {
-      const row = document.createElement("div");
-      row.className = "hbar-row";
-      const widthPct = (c.count / max) * 100;
-      row.innerHTML = `
-        <span class="hbar-row__label" title="${escapeHtml(c.label)}">${escapeHtml(c.label)}</span>
-        <div class="hbar-row__track"><div class="hbar-row__fill" style="width:${widthPct}%;background:var(--series-3)"></div></div>
-        <span class="hbar-row__value">${c.count} (${fmt(c.pct_cases, 1)}%)</span>
-      `;
-      const fill = row.querySelector(".hbar-row__fill");
-      fill.addEventListener("mouseenter", (e) => showTooltip(e, `${escapeHtml(c.label)}: ${c.count} · ${fmt(c.pct_responses, 1)}% respuestas · ${fmt(c.pct_cases, 1)}% casos`));
-      fill.addEventListener("mousemove", moveTooltip);
-      fill.addEventListener("mouseleave", hideTooltip);
-      container.appendChild(row);
-    });
-  }
-
-  function openCreateMrsetModal() {
-    const varChecklist = state.variables.map((v) => `
-      <label class="checklist-item">
-        <input type="checkbox" class="mrset-var-checkbox" value="${escapeHtml(v.name)}">
-        <span>${escapeHtml(v.name)}</span>
-        ${roleBadge(v.role)}
-      </label>
-    `).join("");
-
-    openModal(`
-      <div class="modal-header"><h3>Crear conjunto de respuesta múltiple</h3><button class="modal-close" aria-label="Cerrar">&times;</button></div>
-      <div class="modal-body">
-        <label class="field"><span>Nombre (identificador)</span><input id="mrsetName" type="text" placeholder="p. ej. medios"></label>
-        <label class="field" style="margin-top:12px"><span>Etiqueta descriptiva (opcional)</span><input id="mrsetLabel" type="text" placeholder="p. ej. Medios consultados"></label>
-        <div class="field" style="margin-top:12px">
-          <span>Tipo de conjunto</span>
-          <div class="radio-row">
-            <label><input type="radio" name="mrsetType" value="dichotomy" checked> Dicotomías — cada variable es sí/no (p. ej. varias casillas independientes)</label>
-            <label><input type="radio" name="mrsetType" value="category"> Categorías — varias variables comparten el mismo dominio (p. ej. 1ª y 2ª opción)</label>
-          </div>
-        </div>
-        <div id="mrsetDichotomyValue" class="field" style="margin-top:12px">
-          <span>Valor que indica "seleccionado"</span>
-          <input id="mrsetDichValue" type="text" value="1">
-        </div>
-        <div class="field" style="margin-top:12px">
-          <span>Variables incluidas (mínimo 2)</span>
-          <div class="checklist">${varChecklist}</div>
-        </div>
-        <div id="modalError" class="modal-error" hidden></div>
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn--ghost modal-close">Cancelar</button>
-        <button id="mrsetSubmit" class="btn btn--primary">Crear</button>
-      </div>
-    `);
-
-    modalBody.querySelectorAll('input[name="mrsetType"]').forEach((radio) => {
-      radio.addEventListener("change", () => {
-        el("mrsetDichotomyValue").hidden = radio.value === "category";
-      });
-    });
-
-    el("mrsetSubmit").addEventListener("click", async () => {
-      const name = el("mrsetName").value.trim();
-      const label = el("mrsetLabel").value.trim();
-      const type = modalBody.querySelector('input[name="mrsetType"]:checked').value;
-      const selected = Array.from(modalBody.querySelectorAll(".mrset-var-checkbox:checked")).map((c) => c.value);
-
-      if (!name) return showModalError("Indica un nombre para el conjunto.");
-      if (selected.length < 2) return showModalError("Selecciona al menos 2 variables.");
-
-      const payload = { name, label, type, variables: selected };
-      if (type === "dichotomy") {
-        payload.dichotomy_value = el("mrsetDichValue").value.trim();
-        const variableLabels = {};
-        selected.forEach((v) => { variableLabels[v] = v; });
-        payload.variable_labels = variableLabels;
-      }
-
-      try {
-        const data = await postJson(`/api/mrsets/${state.sessionId}`, payload);
-        state.mrsets = data.mrsets;
-        closeModal();
-        renderMrsetList();
-        selectMrset(name);
-      } catch (err) {
-        showModalError(err.message);
-      }
-    });
-  }
-
-  // ---------- Regression ----------
-  el("regressionTypeToggle").querySelectorAll(".segmented__btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.regressionType = btn.dataset.type;
-      el("regressionTypeToggle").querySelectorAll(".segmented__btn").forEach((b) => b.classList.toggle("is-active", b === btn));
-      populateRegressionDependent();
-    });
+  document.addEventListener("change", (e) => {
+    const t = e.target;
+    if (t.name === "vars") refreshSet(t.form);
+    else if (t.dataset.missing !== undefined) t.closest(".edit-row").classList.toggle("off", t.checked);
+    else if (t.dataset.reference !== undefined) { state.model.references[t.dataset.reference] = t.value; runModel(); }
   });
-
-  el("regDependent").addEventListener("change", renderRegressionIndependents);
-
-  function populateRegressionDependent() {
-    const select = el("regDependent");
-    const eligible = state.regressionType === "linear"
-      ? state.variables.filter((v) => v.is_scale)
-      : state.variables.filter((v) => v.role === "categorical" && v.n_unique === 2);
-    const prev = select.value;
-    select.innerHTML = eligible.length
-      ? eligible.map((v) => `<option value="${escapeHtml(v.name)}">${escapeHtml(varLabelText(v))}</option>`).join("")
-      : `<option value="">— ninguna variable elegible —</option>`;
-    if (eligible.some((v) => v.name === prev)) select.value = prev;
-    renderRegressionIndependents();
-  }
-
-  function varLabelText(v) {
-    return v.label && v.label !== v.name ? `${v.label} (${v.name})` : v.name;
-  }
-
-  function renderRegressionIndependents() {
-    const dep = el("regDependent").value;
-    const container = el("regIndependents");
-    const previouslyChecked = new Set(
-      Array.from(container.querySelectorAll(".reg-var-checkbox:checked")).map((c) => c.value)
-    );
-    const eligible = state.variables.filter((v) => v.name !== dep && v.role !== "open");
-
-    if (!eligible.length) {
-      container.innerHTML = `<div class="text-secondary" style="font-size:12.5px;padding:6px 4px">No hay variables disponibles.</div>`;
-      return;
-    }
-
-    container.innerHTML = eligible.map((v) => `
-      <div class="checklist-item-wrap">
-        <label class="checklist-item">
-          <input type="checkbox" class="reg-var-checkbox" value="${escapeHtml(v.name)}" ${previouslyChecked.has(v.name) ? "checked" : ""}>
-          <span>${escapeHtml(varLabelText(v))}</span>
-          ${roleBadge(v.role)}
-        </label>
-        ${v.role === "categorical" ? `<select class="reg-ref-select" data-var="${escapeHtml(v.name)}" hidden></select>` : ""}
-      </div>
-    `).join("");
-
-    container.querySelectorAll(".reg-var-checkbox").forEach((cb) => {
-      cb.addEventListener("change", () => onRegressionVarToggle(cb));
-      if (cb.checked) onRegressionVarToggle(cb);
-    });
-  }
-
-  async function onRegressionVarToggle(checkbox) {
-    const varName = checkbox.value;
-    const wrap = checkbox.closest(".checklist-item-wrap");
-    const refSelect = wrap.querySelector(".reg-ref-select");
-    if (!refSelect) return;
-
-    if (!checkbox.checked) {
-      refSelect.hidden = true;
-      refSelect.innerHTML = "";
-      return;
-    }
-
-    refSelect.hidden = false;
-    refSelect.innerHTML = `<option>Cargando categorías…</option>`;
-    try {
-      const res = await fetch(`/api/variable/${state.sessionId}/${encodeURIComponent(varName)}`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Error al cargar categorías.");
-      refSelect.innerHTML = data.frequencies
-        .map((f, i) => `<option value="${escapeHtml(f.label)}">${escapeHtml(f.label)}${i === 0 ? " — referencia por defecto" : ""}</option>`)
-        .join("");
-    } catch (err) {
-      refSelect.innerHTML = `<option value="">Error al cargar categorías</option>`;
-    }
-  }
-
-  el("regSubmit").addEventListener("click", async () => {
-    const dependent = el("regDependent").value;
-    if (!dependent) return renderRegressionError("Elige una variable dependiente.");
-    const independents = Array.from(el("regIndependents").querySelectorAll(".reg-var-checkbox:checked")).map((c) => c.value);
-    if (!independents.length) return renderRegressionError("Selecciona al menos una variable independiente.");
-
-    const references = {};
-    el("regIndependents").querySelectorAll(".reg-ref-select").forEach((sel) => {
-      if (!sel.hidden && sel.value) references[sel.dataset.var] = sel.value;
-    });
-
-    const content = el("regressionContent");
-    el("regressionEmpty").hidden = true;
-    content.hidden = false;
-    content.innerHTML = `<div class="empty-state">Calculando…</div>`;
-
-    const endpoint = state.regressionType === "linear" ? "linear" : "logistic";
-    try {
-      const data = await postJson(`/api/regression/${state.sessionId}/${endpoint}`, { dependent, independents, references });
-      renderRegressionResult(data);
-    } catch (err) {
-      renderRegressionError(err.message);
-    }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("popover").hidden) { closePopover(); popoverAnchor?.focus(); }
+    if (e.key === "Enter" && e.target.dataset.filter !== undefined) e.preventDefault();
   });
+  addEventListener("resize", closePopover);
 
-  function renderRegressionError(message) {
-    const content = el("regressionContent");
-    el("regressionEmpty").hidden = true;
-    content.hidden = false;
-    content.innerHTML = `<div class="empty-state">${escapeHtml(message)}</div>`;
+  // ---------- Tema ----------
+
+  function setTheme(theme, save) {
+    document.documentElement.dataset.theme = theme;
+    $("themeBtn").textContent = theme === "dark" ? "Modo claro" : "Modo oscuro";
+    if (save) localStorage.setItem("pretest-theme", theme);
   }
-
-  function renderRegressionResult(data) {
-    const content = el("regressionContent");
-    const isLogit = data.type === "logistic";
-    const depHeading = varHeadingHtml(data.dependent, data.dependent_label);
-
-    const summaryTiles = isLogit
-      ? `${statTile("N", data.n)}${statTile("Pseudo R² (McFadden)", fmt(data.pseudo_r_squared, 3))}${statTile("Log-verosimilitud", fmt(data.log_likelihood, 2))}`
-      : `${statTile("N", data.n)}${statTile("R²", fmt(data.r_squared, 3))}${statTile("R² ajustado", fmt(data.r_squared_adj, 3))}${data.f_statistic !== null ? statTile("F", fmt(data.f_statistic, 2)) : ""}`;
-
-    const rows = data.coefficients.map((c) => `
-      <tr>
-        <td style="text-align:left">${escapeHtml(c.term)}</td>
-        <td>${fmt(c.coef, 3)}</td>
-        <td>${fmt(c.std_err, 3)}</td>
-        ${isLogit ? `<td>${fmt(c.odds_ratio, 3)}</td>` : ""}
-        <td class="${c.significant_at_05 ? "text-significant" : ""}">${fmtP(c.p_value)}</td>
-      </tr>
-    `).join("");
-
-    content.innerHTML = `
-      <div class="card">
-        <h3>${isLogit ? "Regresión logística" : "Regresión lineal múltiple"}: ${depHeading}</h3>
-        ${isLogit ? `<p class="modal-hint">Modela la probabilidad de "${escapeHtml(data.dependent_event)}" frente a la referencia "${escapeHtml(data.dependent_reference)}".</p>` : ""}
-        <div class="stat-grid" style="margin-top:14px">${summaryTiles}</div>
-      </div>
-      <div class="card">
-        <h3>Coeficientes</h3>
-        <div style="overflow-x:auto">
-          <table>
-            <thead>
-              <tr>
-                <th style="text-align:left">Término</th>
-                <th>Coef.</th>
-                <th>Error típico</th>
-                ${isLogit ? "<th>Odds ratio</th>" : ""}
-                <th>p-valor</th>
-              </tr>
-            </thead>
-            <tbody>${rows}</tbody>
-          </table>
-        </div>
-        <p class="modal-hint" style="margin-top:14px">Los predictores categóricos se muestran como "variable = categoría (ref: categoría de referencia)". Por defecto la referencia es la categoría más baja según el orden lógico de la variable; puedes cambiarla en el desplegable que aparece junto a cada variable categórica marcada. En verde, los coeficientes significativos (p &lt; 0,05).</p>
-      </div>
-    `;
-  }
-
-  // ---------- Utils ----------
-  function escapeHtml(str) {
-    return String(str).replace(/[&<>"']/g, (c) => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-    }[c]));
-  }
+  setTheme(localStorage.getItem("pretest-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+  render();
 })();

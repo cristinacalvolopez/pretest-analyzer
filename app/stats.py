@@ -1,7 +1,8 @@
-"""Estadística descriptiva básica y tablas cruzadas con chi-cuadrado."""
+"""Estadística descriptiva, comparaciones entre grupos y recodificación."""
 import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
+from statsmodels.stats.oneway import anova_oneway
 
 CATEGORICAL_MAX_UNIQUE = 10
 OPEN_MIN_UNIQUE = 20
@@ -91,31 +92,43 @@ def _numeric_stats(clean: pd.Series) -> dict:
     }
 
 
+def _nice_bins(clean: pd.Series) -> list[dict]:
+    """Agrupa en tramos redondos (de 1, 2, 5, 10, 20…), fáciles de leer."""
+    low, high = float(clean.min()), float(clean.max())
+    integers = bool((clean == clean.round()).all())
+    if low == high:
+        return [{"from": low, "to": high, "single": True, "count": int(len(clean))}]
+    if integers and high - low <= 14:
+        step = 1.0
+    else:
+        raw = (high - low) / 10
+        base = 10 ** np.floor(np.log10(raw))
+        step = float(next(m * base for m in (1, 2, 5, 10) if m * base >= raw * 0.999))
+        if integers:
+            step = max(step, 1.0)
+    first = np.floor(low / step)
+    index = np.floor(clean / step + 1e-9) - first
+    n_bins = int(index.max()) + 1
+    counts = np.bincount(index.astype(int), minlength=n_bins)
+    single = integers and step == 1
+    bins = []
+    for k in range(n_bins):
+        start = round((first + k) * step, 10)
+        end = round(start + step, 10)
+        bins.append(
+            {"from": start, "to": end - 1 if integers else end, "single": single, "count": int(counts[k])}
+        )
+    return bins
+
+
 def describe_numeric(series: pd.Series) -> dict:
-    n = int(series.shape[0])
-    missing = int(series.isna().sum())
     clean = series.dropna().astype(float)
-
+    clean = clean[np.isfinite(clean)]
+    stats_dict = {"n": int(series.shape[0]), "missing": int(series.isna().sum())}
     if clean.empty:
-        return {
-            "role": "numeric",
-            "stats": {"n": n, "missing": missing},
-            "histogram": {"bin_edges": [], "counts": []},
-        }
-
-    stats_dict = {"n": n, "missing": missing, **_numeric_stats(clean)}
-
-    n_bins = min(10, max(3, int(np.sqrt(len(clean)))))
-    counts, bin_edges = np.histogram(clean, bins=n_bins)
-
-    return {
-        "role": "numeric",
-        "stats": stats_dict,
-        "histogram": {
-            "bin_edges": [float(x) for x in bin_edges],
-            "counts": [int(c) for c in counts],
-        },
-    }
+        return {"role": "numeric", "stats": stats_dict, "bins": []}
+    stats_dict.update(_numeric_stats(clean))
+    return {"role": "numeric", "stats": stats_dict, "bins": _nice_bins(clean)}
 
 
 def category_order(series: pd.Series, labels: list[str]) -> list[str]:
@@ -175,7 +188,7 @@ def crosstab_chi2(df: pd.DataFrame, var1: str, var2: str) -> dict:
 
     if table.shape[0] < 2 or table.shape[1] < 2:
         raise ValueError(
-            "Cada variable necesita al menos 2 categorías con datos para calcular chi-cuadrado."
+            "No se puede comparar: entre quienes responden a las dos preguntas, una de ellas tiene una sola respuesta."
         )
 
     row_order = category_order(df[var1], list(table.index))
@@ -212,71 +225,42 @@ def crosstab_chi2(df: pd.DataFrame, var1: str, var2: str) -> dict:
     }
 
 
-def recode_numeric(series: pd.Series, rules: list[dict], other_label: str | None) -> pd.Series:
-    """Recodifica una variable numérica en categorías a partir de rangos [min, max].
+def compare_means(df: pd.DataFrame, var: str, by: str) -> dict:
+    """Media de una variable numérica en cada grupo, con el ANOVA de Welch.
 
-    Las reglas se evalúan en orden y gana la primera que encaje (min/max son
-    inclusivos; None significa "sin límite" por ese lado). Los valores
-    perdidos del origen siguen siendo perdidos en el resultado. El resultado
-    es categórico con las categorías en el orden en que se definieron las
-    reglas (p. ej. Joven/Adulto/Mayor), para que tablas y gráficos respeten
-    ese orden en vez de caer al alfabético.
+    La versión de Welch no supone que todos los grupos tengan la misma varianza.
     """
-    values = series.astype(float)
-    result = pd.Series([None] * len(series), index=series.index, dtype=object)
-    unmatched = pd.Series(True, index=series.index)
-    category_labels: list[str] = []
+    sub = df[[var, by]].dropna()
+    groups_text = as_text(sub[by])
+    labels = category_order(df[by], groups_text.unique().tolist())
+    values = {g: sub.loc[groups_text == g, var].astype(float) for g in labels}
+    groups = [
+        {"label": g, "n": int(len(x)), "mean": float(x.mean()), "sd": float(x.std()) if len(x) > 1 else None}
+        for g, x in values.items()
+    ]
+    result = {"groups": groups, "test": None}
 
-    for rule in rules:
-        lo, hi, label = rule.get("min"), rule.get("max"), rule["label"]
-        if label not in category_labels:
-            category_labels.append(label)
-        mask = unmatched & values.notna()
-        if lo is not None:
-            mask &= values >= lo
-        if hi is not None:
-            mask &= values <= hi
-        result[mask] = label
-        unmatched &= ~mask
-
-    if other_label:
-        result[unmatched & values.notna()] = other_label
-        if other_label not in category_labels:
-            category_labels.append(other_label)
-
-    return pd.Series(pd.Categorical(result, categories=category_labels), index=series.index)
+    usable = [x for x in values.values() if len(x) > 1 and x.var() > 0]
+    if len(usable) >= 2 and len(usable) == len(values):
+        test = anova_oneway(usable, use_var="unequal")
+        pooled = pd.concat(usable)
+        between = sum(len(x) * (x.mean() - pooled.mean()) ** 2 for x in usable)
+        result["test"] = {
+            "statistic": float(test.statistic),
+            "df1": float(test.df_num),
+            "df2": float(test.df_denom),
+            "p_value": float(test.pvalue),
+            "eta2": float(between / ((pooled - pooled.mean()) ** 2).sum()),
+        }
+    return result
 
 
-def recode_categorical(series: pd.Series, rules: list[dict], other_label: str | None) -> pd.Series:
-    """Recodifica una variable categórica agrupando valores originales bajo nuevas etiquetas.
+def recode_cuts(series: pd.Series, cuts: list[float], labels: list[str]) -> pd.Series:
+    """Agrupa una variable numérica en tramos; cada corte es el inicio del tramo siguiente.
 
-    El resultado es categórico con las categorías en el orden en que se
-    definieron las reglas (más "otros", si lo hay), para conservar un orden
-    con sentido en vez de caer en el alfabético.
+    Dos tramos con la misma etiqueta forman una sola categoría.
     """
-    mapping: dict[str, str] = {}
-    category_labels: list[str] = []
-    for rule in rules:
-        label = rule["label"]
-        if label not in category_labels:
-            category_labels.append(label)
-        for v in rule["values"]:
-            mapping[str(v)] = label
-
-    def map_value(v):
-        if pd.isna(v):
-            return None
-        key = value_text(v)
-        if key in mapping:
-            return mapping[key]
-        return other_label if other_label else key
-
-    result = series.map(map_value)
-
-    if other_label and other_label not in category_labels:
-        category_labels.append(other_label)
-    for v in result.dropna().unique():
-        if v not in category_labels:
-            category_labels.append(v)
-
-    return pd.Series(pd.Categorical(result, categories=category_labels), index=series.index)
+    codes = pd.cut(series.astype(float), [-np.inf, *cuts, np.inf], right=False, labels=False)
+    text = codes.map(lambda c: labels[int(c)], na_action="ignore").astype(object)
+    categories = list(dict.fromkeys(labels))
+    return pd.Series(pd.Categorical(text, categories=categories, ordered=True), index=series.index)

@@ -89,9 +89,25 @@ def build_category_summary(df: pd.DataFrame, variables: list[str]) -> dict:
     return {"type": "category", "n_responses": n_responses, "n_cases": n_cases, "categories": categories}
 
 
-def build_summary(df: pd.DataFrame, mrset: dict) -> dict:
+def build_summary(df: pd.DataFrame, mrset: dict, labels: dict[str, str]) -> dict:
     if mrset["type"] == "dichotomy":
-        return build_dichotomy_summary(
-            df, mrset["variables"], mrset.get("variable_labels", {}), mrset["dichotomy_value"]
-        )
+        return build_dichotomy_summary(df, mrset["variables"], labels, mrset["dichotomy_value"])
     return build_category_summary(df, mrset["variables"])
+
+
+def compare_summary(df: pd.DataFrame, mrset: dict, labels: dict[str, str], by: str) -> dict:
+    """Porcentaje de casos que elige cada opción, por separado en cada grupo."""
+    groups_text = statsmod.as_text(df[by])
+    total = build_summary(df[groups_text.notna()], mrset, labels)
+    key = "variable" if mrset["type"] == "dichotomy" else "label"
+    groups = []
+    for g in statsmod.category_order(df[by], groups_text.dropna().unique().tolist()):
+        part = build_summary(df[groups_text == g], mrset, labels)
+        counts = {c[key]: c["count"] for c in part["categories"]}
+        groups.append({"label": g, "n": part["n_cases"], "counts": [counts.get(c[key], 0) for c in total["categories"]]})
+    return {
+        "options": [c["label"] for c in total["categories"]],
+        "groups": groups,
+        "n_cases": total["n_cases"],
+        "warning": total.get("warning"),
+    }

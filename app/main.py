@@ -2,15 +2,12 @@ import sys
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from . import mrsets as mrsetsmod
-from . import regression as regressionmod
-from . import stats as statsmod
-from . import store
+from . import export, mrsets, regression, review, stats, store
 from .readers import read_dataset
 
 # Dentro de un ejecutable de PyInstaller, __file__ no apunta a una ruta real
@@ -21,310 +18,329 @@ else:
     BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_OPEN_ANSWERS = 200
 
 app = FastAPI(title="Pretest Analyzer")
 
 
-def _get_df_or_404(session_id: str):
-    try:
-        return store.get_df(session_id)
-    except KeyError as e:
-        raise HTTPException(404, str(e))
+@app.middleware("http")
+async def revalidate(request: Request, call_next):
+    """Evita que el navegador mezcle archivos de una versión anterior de la app."""
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
+
+@app.exception_handler(ValueError)
+async def value_error(request: Request, exc: ValueError):
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+def _session(session_id: str) -> dict:
+    try:
+        return store.get(session_id)
+    except KeyError as e:
+        raise HTTPException(404, e.args[0])
+
+
+def _check_vars(session: dict, names: list[str]) -> None:
+    for name in names:
+        if name not in session["df"].columns:
+            raise HTTPException(404, f"No se encuentra la pregunta «{name}».")
+
+
+def _state(session: dict) -> dict:
+    variables = stats.variable_summary(session["df"], session["labels"])
+    for v in variables:
+        v["hidden"] = v["name"] in session["hidden"]
+    return {
+        "filename": session["filename"],
+        "n_rows": int(len(session["df"])),
+        "variables": variables,
+        "mrsets": [{"id": k, **m} for k, m in session["mrsets"].items()],
+        "notices": review.build_notices(session, variables),
+        "can_undo": bool(session["undo"]),
+    }
+
+
+# ---------- Archivo y estado ----------
 
 @app.post("/api/upload")
 async def upload(file: UploadFile = File(...)):
     content = await file.read()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "El archivo supera el límite de 25 MB.")
-
     try:
         df, labels = read_dataset(file.filename, content)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception as e:
         raise HTTPException(400, f"No se pudo leer el archivo: {e}")
-
-    if df.shape[1] == 0:
-        raise HTTPException(400, "El archivo no contiene columnas.")
-
+    if df.shape[0] == 0 or df.shape[1] == 0:
+        raise HTTPException(400, "El archivo no contiene datos.")
     session_id = store.create_session(df, file.filename, labels)
-    return {
-        "session_id": session_id,
-        "filename": file.filename,
-        "n_rows": int(df.shape[0]),
-        "n_cols": int(df.shape[1]),
-        "variables": statsmod.variable_summary(df, labels),
-    }
+    return {"session_id": session_id, **_state(store.get(session_id))}
 
 
-@app.get("/api/variable/{session_id}/{var_name}")
-async def variable_detail(session_id: str, var_name: str):
-    df = _get_df_or_404(session_id)
-    if var_name not in df.columns:
-        raise HTTPException(404, "Variable no encontrada.")
-
-    series = df[var_name]
-    role = statsmod.classify_role(series)
-    result = statsmod.describe_numeric(series) if role == "numeric" else statsmod.describe_categorical(series)
-    result["name"] = var_name
-    result["label"] = store.get_labels(session_id).get(var_name, var_name)
-    return result
-
-
-@app.get("/api/crosstab/{session_id}")
-async def crosstab(session_id: str, var1: str, var2: str):
-    df = _get_df_or_404(session_id)
-    if var1 not in df.columns or var2 not in df.columns:
-        raise HTTPException(404, "Variable no encontrada.")
-    if var1 == var2:
-        raise HTTPException(400, "Elige dos variables distintas.")
-
-    try:
-        result = statsmod.crosstab_chi2(df, var1, var2)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-
-    labels = store.get_labels(session_id)
-    result["var1_label"] = labels.get(var1, var1)
-    result["var2_label"] = labels.get(var2, var2)
-    return result
-
-
-@app.delete("/api/session/{session_id}")
-async def remove_session(session_id: str):
-    store.delete_session(session_id)
+@app.delete("/api/{sid}")
+async def remove_session(sid: str):
+    store.delete_session(sid)
     return {"ok": True}
 
 
-# ---------- Renombrar variables y categorías ----------
-
-class RenameVariableRequest(BaseModel):
-    new_name: str
-
-
-@app.post("/api/variables/{session_id}/{var_name}/rename")
-async def rename_variable(session_id: str, var_name: str, payload: RenameVariableRequest):
-    df = _get_df_or_404(session_id)
-    if var_name not in df.columns:
-        raise HTTPException(404, "Variable no encontrada.")
-
-    new_name = payload.new_name.strip()
-    if not new_name:
-        raise HTTPException(400, "El nombre no puede estar vacío.")
-    if new_name != var_name and new_name in df.columns:
-        raise HTTPException(400, "Ya existe una variable con ese nombre.")
-
-    store.rename_column(session_id, var_name, new_name)
-    return {
-        "variables": statsmod.variable_summary(store.get_df(session_id), store.get_labels(session_id)),
-        "new_name": new_name,
-    }
+@app.post("/api/{sid}/undo")
+async def undo(sid: str):
+    session = _session(sid)
+    if not store.undo(session):
+        raise ValueError("No hay nada que deshacer.")
+    return _state(session)
 
 
-class RelabelRequest(BaseModel):
-    mapping: dict[str, str]
+# ---------- Ver una pregunta ----------
+
+def _question(session: dict, id: str, by: str | None) -> dict:
+    """Todo lo necesario para mostrar una pregunta, sola o comparada por grupos."""
+    df, labels = session["df"], session["labels"]
+    if by:
+        _check_vars(session, [by])
+        if stats.classify_role(df[by]) != "categorical":
+            raise ValueError("Solo se puede comparar por preguntas con categorías.")
+
+    if id.startswith("mr:"):
+        mrset = session["mrsets"].get(id[3:])
+        if mrset is None:
+            raise HTTPException(404, "No se encuentra el conjunto.")
+        summary = mrsets.build_summary(df, mrset, labels)
+        result = {"kind": "multi", "label": mrset["label"], "type": mrset["type"], **summary}
+        if by:
+            result["comparison"] = mrsets.compare_summary(df, mrset, labels, by)
+    else:
+        _check_vars(session, [id])
+        role = stats.classify_role(df[id])
+        result = stats.describe_numeric(df[id]) if role == "numeric" else stats.describe_categorical(df[id])
+        result |= {"kind": role, "name": id, "label": labels.get(id, id)}
+        if by == id:
+            raise ValueError("Elige una pregunta distinta para comparar.")
+        if by and role == "numeric":
+            result["comparison"] = stats.compare_means(df, id, by)
+        elif by and role == "categorical":
+            result["comparison"] = stats.crosstab_chi2(df, id, by)
+    result["id"] = id
+    if by:
+        result |= {"by": by, "by_label": labels.get(by, by)}
+    return result
 
 
-@app.post("/api/variables/{session_id}/{var_name}/relabel")
-async def relabel_variable(session_id: str, var_name: str, payload: RelabelRequest):
-    df = _get_df_or_404(session_id)
-    if var_name not in df.columns:
-        raise HTTPException(404, "Variable no encontrada.")
-    if statsmod.classify_role(df[var_name]) != "categorical":
-        raise HTTPException(400, "Solo se pueden editar etiquetas de variables categóricas.")
-
-    cleaned = {k: v.strip() for k, v in payload.mapping.items() if v.strip()}
-    store.relabel_column(session_id, var_name, cleaned)
-    df = store.get_df(session_id)
-    detail = statsmod.describe_categorical(df[var_name])
-    detail["name"] = var_name
-    detail["label"] = store.get_labels(session_id).get(var_name, var_name)
-    return {
-        "variables": statsmod.variable_summary(df, store.get_labels(session_id)),
-        "detail": detail,
-    }
+@app.get("/api/{sid}/question")
+async def question(sid: str, id: str, by: str | None = None):
+    result = _question(_session(sid), id, by)
+    if result["kind"] == "open":
+        result["frequencies"] = result["frequencies"][:MAX_OPEN_ANSWERS]
+    return result
 
 
-# ---------- Recodificación ----------
-
-class NumericRecodeRule(BaseModel):
-    min: float | None = None
-    max: float | None = None
-    label: str = Field(min_length=1)
-
-
-class NumericRecodeRequest(BaseModel):
-    source_var: str
-    new_var: str
-    rules: list[NumericRecodeRule]
-    other_label: str | None = None
-
-
-@app.post("/api/recode/{session_id}/numeric")
-async def recode_numeric_endpoint(session_id: str, payload: NumericRecodeRequest):
-    df = _get_df_or_404(session_id)
-    if payload.source_var not in df.columns:
-        raise HTTPException(404, "Variable no encontrada.")
-    if not payload.rules:
-        raise HTTPException(400, "Añade al menos un rango.")
-
-    new_var = payload.new_var.strip()
-    if not new_var:
-        raise HTTPException(400, "Indica un nombre para la nueva variable.")
-    if new_var in df.columns:
-        raise HTTPException(400, "Ya existe una variable con ese nombre. Elige otro.")
-
-    new_series = statsmod.recode_numeric(
-        df[payload.source_var], [r.model_dump() for r in payload.rules], payload.other_label
+@app.get("/api/{sid}/excel")
+async def excel(sid: str, id: str, by: str | None = None):
+    content = export.to_excel(_question(_session(sid), id, by))
+    return Response(
+        content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment"},
     )
-    store.set_column(session_id, new_var, new_series)
-    return {
-        "variables": statsmod.variable_summary(store.get_df(session_id), store.get_labels(session_id)),
-        "new_var": new_var,
-    }
 
 
-class CategoricalRecodeRule(BaseModel):
-    values: list[str]
-    label: str = Field(min_length=1)
+# ---------- Cambiar los datos ----------
+
+class EditRequest(BaseModel):
+    var: str
+    label: str
+    name: str
+    mapping: dict[str, str] = {}
+    missing: list[str] = []
+    as_new: bool = False
 
 
-class CategoricalRecodeRequest(BaseModel):
-    source_var: str
-    new_var: str
-    rules: list[CategoricalRecodeRule]
-    other_label: str | None = None
+@app.post("/api/{sid}/edit")
+async def edit(sid: str, p: EditRequest):
+    session = _session(sid)
+    _check_vars(session, [p.var])
+    df = session["df"]
+    name, label = p.name.strip(), p.label.strip()
+    if not name:
+        raise ValueError("El nombre corto no puede quedar vacío.")
+    if name in df.columns and (p.as_new or name != p.var):
+        raise ValueError(f"Ya hay otra pregunta con el nombre corto «{name}». Escribe uno distinto.")
+
+    series = df[p.var]
+    mapping = {k: v.strip() for k, v in p.mapping.items() if v.strip() and v.strip() != k}
+    if p.missing:
+        series = store.without_values(series, p.missing)
+    if mapping:
+        series = store.relabel(series, mapping)
+
+    store.checkpoint(session)
+    if p.as_new:
+        store.insert_after(session, p.var, name, series)
+    else:
+        if p.missing or mapping:
+            store.set_column(session, p.var, series)
+        if name != p.var:
+            store.rename_column(session, p.var, name)
+    session["labels"][name] = label or name
+    return {**_state(session), "id": name}
 
 
-@app.post("/api/recode/{session_id}/categorical")
-async def recode_categorical_endpoint(session_id: str, payload: CategoricalRecodeRequest):
-    df = _get_df_or_404(session_id)
-    if payload.source_var not in df.columns:
-        raise HTTPException(404, "Variable no encontrada.")
-    if not payload.rules:
-        raise HTTPException(400, "Añade al menos una categoría.")
+class CutsRequest(BaseModel):
+    var: str
+    cuts: list[float]
+    labels: list[str] = []
+    name: str = ""
+    label: str = ""
+    preview: bool = False
 
-    new_var = payload.new_var.strip()
-    if not new_var:
-        raise HTTPException(400, "Indica un nombre para la nueva variable.")
-    if new_var in df.columns:
-        raise HTTPException(400, "Ya existe una variable con ese nombre. Elige otro.")
 
-    new_series = statsmod.recode_categorical(
-        df[payload.source_var], [r.model_dump() for r in payload.rules], payload.other_label
-    )
-    store.set_column(session_id, new_var, new_series)
-    return {
-        "variables": statsmod.variable_summary(store.get_df(session_id), store.get_labels(session_id)),
-        "new_var": new_var,
-    }
+@app.post("/api/{sid}/cuts")
+async def cuts(sid: str, p: CutsRequest):
+    session = _session(sid)
+    _check_vars(session, [p.var])
+    df = session["df"]
+    if not stats.is_scale(df[p.var]):
+        raise ValueError("Solo se pueden agrupar en tramos las preguntas numéricas.")
+    points = sorted(set(p.cuts))
+    if not points:
+        raise ValueError("Escribe al menos un número.")
+    if p.preview:
+        blank = [str(i) for i in range(len(points) + 1)]
+        counts = stats.recode_cuts(df[p.var], points, blank).value_counts()
+        clean = df[p.var].dropna()
+        return {
+            "cuts": points,
+            "counts": [int(counts.get(b, 0)) for b in blank],
+            "integers": bool((clean == clean.round()).all()),
+        }
+
+    labels = [x.strip() for x in p.labels]
+    name = p.name.strip()
+    if len(labels) != len(points) + 1 or not all(labels):
+        raise ValueError("Cada grupo necesita un nombre.")
+    if not name or name in df.columns:
+        raise ValueError("Escribe un nombre corto que no esté usado.")
+    series = stats.recode_cuts(df[p.var], points, labels)
+    store.checkpoint(session)
+    store.insert_after(session, p.var, name, series)
+    session["labels"][name] = p.label.strip() or name
+    return {**_state(session), "id": name}
+
+
+class HideRequest(BaseModel):
+    vars: list[str]
+    hidden: bool = True
+
+
+@app.post("/api/{sid}/hide")
+async def hide(sid: str, p: HideRequest):
+    session = _session(sid)
+    _check_vars(session, p.vars)
+    store.checkpoint(session)
+    if p.hidden:
+        session["hidden"].update(p.vars)
+    else:
+        session["hidden"].difference_update(p.vars)
+    return _state(session)
+
+
+# ---------- Avisos ----------
+
+class NoticeRequest(BaseModel):
+    kind: Literal["nonresponse", "empty", "constant", "duplicates"]
+    vars: list[str] = []
+    action: Literal["apply", "dismiss"]
+
+
+@app.post("/api/{sid}/notice")
+async def notice(sid: str, p: NoticeRequest):
+    session = _session(sid)
+    _check_vars(session, p.vars)
+    df = session["df"]
+    store.checkpoint(session)
+    if p.action == "dismiss":
+        session["dismissed"].update([p.kind] if p.kind == "duplicates" else [f"{p.kind}:{v}" for v in p.vars])
+    elif p.kind == "duplicates":
+        session["df"] = df[~review.duplicate_rows(df)].reset_index(drop=True)
+    elif p.kind == "nonresponse":
+        session["df"] = df.assign(
+            **{v: store.without_values(df[v], review.nonresponse_values(df[v])) for v in p.vars}
+        )
+    else:
+        session["hidden"].update(p.vars)
+    return _state(session)
 
 
 # ---------- Conjuntos de respuesta múltiple ----------
 
-class MrsetCreateRequest(BaseModel):
-    name: str
-    label: str = ""
+class MrsetRequest(BaseModel):
+    label: str
     type: Literal["dichotomy", "category"]
     variables: list[str]
-    dichotomy_value: str | None = None
-    variable_labels: dict[str, str] = {}
+    dichotomy_value: str = ""
 
 
-@app.get("/api/mrsets/{session_id}")
-async def list_mrsets(session_id: str):
-    _get_df_or_404(session_id)
-    return {"mrsets": store.list_mrsets(session_id)}
+@app.get("/api/{sid}/values")
+async def values(sid: str, vars: str):
+    """Respuestas distintas de varias preguntas (nombres separados por saltos de línea)."""
+    session = _session(sid)
+    names = vars.split("\n")
+    _check_vars(session, names)
+    counts: dict[str, int] = {}
+    max_per_var = 0
+    for name in names:
+        found = stats.as_text(session["df"][name].dropna()).value_counts()
+        max_per_var = max(max_per_var, len(found))
+        for value, n in found.items():
+            counts[value] = counts.get(value, 0) + int(n)
+    return {"values": sorted(counts, key=lambda v: -counts[v])[:50], "max_per_var": max_per_var}
 
 
-@app.post("/api/mrsets/{session_id}")
-async def create_mrset(session_id: str, payload: MrsetCreateRequest):
-    df = _get_df_or_404(session_id)
-
-    name = payload.name.strip()
-    if not name:
-        raise HTTPException(400, "Indica un nombre para el conjunto.")
-    if len(payload.variables) < 2:
-        raise HTTPException(400, "Selecciona al menos 2 variables.")
-    missing = [v for v in payload.variables if v not in df.columns]
-    if missing:
-        raise HTTPException(404, f"Variable no encontrada: {missing[0]}")
-    if payload.type == "dichotomy" and not (payload.dichotomy_value or "").strip():
-        raise HTTPException(400, "Indica el valor que representa 'seleccionado'.")
-
-    store.upsert_mrset(
-        session_id,
-        name,
-        {
-            "label": payload.label.strip() or name,
-            "type": payload.type,
-            "variables": payload.variables,
-            "dichotomy_value": (payload.dichotomy_value or "").strip(),
-            "variable_labels": payload.variable_labels,
-        },
-    )
-    return {"mrsets": store.list_mrsets(session_id)}
+@app.post("/api/{sid}/mrset")
+async def create_mrset(sid: str, p: MrsetRequest):
+    session = _session(sid)
+    _check_vars(session, p.variables)
+    if not p.label.strip():
+        raise ValueError("Escribe un título para la pregunta.")
+    if len(p.variables) < 2:
+        raise ValueError("Elige al menos dos preguntas.")
+    if p.type == "dichotomy" and not p.dichotomy_value.strip():
+        raise ValueError("Indica qué respuesta significa que se marcó la opción.")
+    store.checkpoint(session)
+    used = {int(k[1:]) for k in session["mrsets"]}
+    key = f"c{max(used, default=0) + 1}"
+    session["mrsets"][key] = {**p.model_dump(), "label": p.label.strip()}
+    return {**_state(session), "id": f"mr:{key}"}
 
 
-@app.delete("/api/mrsets/{session_id}/{name}")
-async def remove_mrset(session_id: str, name: str):
-    _get_df_or_404(session_id)
-    store.delete_mrset(session_id, name)
-    return {"ok": True}
+@app.delete("/api/{sid}/mrset")
+async def remove_mrset(sid: str, id: str):
+    session = _session(sid)
+    if id not in session["mrsets"]:
+        raise HTTPException(404, "No se encuentra el conjunto.")
+    store.checkpoint(session)
+    session["mrsets"].pop(id)
+    return _state(session)
 
 
-@app.get("/api/mrsets/{session_id}/{name}/summary")
-async def mrset_summary(session_id: str, name: str):
-    df = _get_df_or_404(session_id)
-    mrset = store.get_mrset(session_id, name)
-    if mrset is None:
-        raise HTTPException(404, "Conjunto no encontrado.")
-    return mrsetsmod.build_summary(df, mrset)
+# ---------- Relaciones (regresión) ----------
 
-
-# ---------- Regresión ----------
-
-class RegressionRequest(BaseModel):
+class ModelRequest(BaseModel):
     dependent: str
     independents: list[str]
     references: dict[str, str] = {}
 
 
-def _check_regression_vars(df, dependent: str, independents: list[str]) -> None:
-    if dependent not in df.columns:
-        raise HTTPException(404, "Variable dependiente no encontrada.")
-    missing = [v for v in independents if v not in df.columns]
-    if missing:
-        raise HTTPException(404, f"Variable no encontrada: {missing[0]}")
-
-
-@app.post("/api/regression/{session_id}/linear")
-async def regression_linear(session_id: str, payload: RegressionRequest):
-    df = _get_df_or_404(session_id)
-    _check_regression_vars(df, payload.dependent, payload.independents)
-    try:
-        result = regressionmod.run_linear(df, payload.dependent, payload.independents, payload.references)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-
-    labels = store.get_labels(session_id)
-    result["dependent_label"] = labels.get(payload.dependent, payload.dependent)
-    return result
-
-
-@app.post("/api/regression/{session_id}/logistic")
-async def regression_logistic(session_id: str, payload: RegressionRequest):
-    df = _get_df_or_404(session_id)
-    _check_regression_vars(df, payload.dependent, payload.independents)
-    try:
-        result = regressionmod.run_logistic(df, payload.dependent, payload.independents, payload.references)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-
-    labels = store.get_labels(session_id)
-    result["dependent_label"] = labels.get(payload.dependent, payload.dependent)
-    return result
+@app.post("/api/{sid}/model")
+async def model(sid: str, p: ModelRequest):
+    session = _session(sid)
+    _check_vars(session, [p.dependent, *p.independents])
+    return regression.run_model(session["df"], p.dependent, p.independents, p.references)
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
