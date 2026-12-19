@@ -12,12 +12,13 @@ no se escriben en disco ni se envían a ningún servidor externo.
 
 - Lee archivos `.xlsx`, `.xls`, `.dta` (Stata) y `.sav` (SPSS), incluyendo
   etiquetas de variable y de valor cuando el archivo las trae.
-- Detecta automáticamente variables numéricas y categóricas, y muestra las
+- Detecta automáticamente variables numéricas, categóricas y abiertas (texto
+  libre, fechas o identificadores), y muestra las
   categorías en su orden natural (numérico o el definido en el archivo
   original), no por frecuencia.
 - Estadísticos descriptivos (media, desviación típica, mediana, cuartiles) e
   histograma para variables numéricas; tabla de frecuencias y gráfico de
-  barras para categóricas.
+  barras para categóricas, con media y mediana si son escalas numéricas.
 - Tablas cruzadas con test de chi-cuadrado (estadístico, grados de libertad,
   p-valor, V de Cramér), porcentajes de columna y aviso si hay frecuencias
   esperadas bajas.

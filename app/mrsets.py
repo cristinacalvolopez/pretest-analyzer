@@ -10,16 +10,25 @@ Dos tipos:
 El resumen replica la tabla de frecuencias de respuesta múltiple de SPSS:
 N y % de respuestas, y % de casos (sobre encuestados con alguna respuesta).
 """
+import re
+
 import pandas as pd
 
 from . import stats as statsmod
 
 
+def _normalize_value(value: str) -> str:
+    """Iguala el valor escrito por el usuario al texto de los datos ("1.0" -> "1")."""
+    text = str(value).strip()
+    return re.sub(r"^(-?\d+)[.,]0+$", r"\1", text)
+
+
 def build_dichotomy_summary(
     df: pd.DataFrame, variables: list[str], variable_labels: dict[str, str], dichotomy_value: str
 ) -> dict:
-    dv = str(dichotomy_value)
-    selected = pd.DataFrame({v: df[v].astype(str) == dv for v in variables})
+    dv = _normalize_value(dichotomy_value)
+    texts = {v: statsmod.as_text(df[v]) for v in variables}
+    selected = pd.DataFrame({v: t == dv for v, t in texts.items()})
     counts = selected.sum(axis=0)
     n_responses = int(counts.sum())
     n_cases = int(selected.any(axis=1).sum())
@@ -38,11 +47,25 @@ def build_dichotomy_summary(
         )
     categories.sort(key=lambda c: -c["count"])
 
-    return {"type": "dichotomy", "n_responses": n_responses, "n_cases": n_cases, "categories": categories}
+    warning = None
+    if n_responses == 0:
+        found = list(dict.fromkeys(x for t in texts.values() for x in t.dropna().unique()))
+        shown = ", ".join(f'"{x}"' for x in found[:8]) + (", …" if len(found) > 8 else "")
+        warning = f'Ningún caso tiene el valor "{dv}" en estas variables.'
+        if found:
+            warning += f" Valores encontrados: {shown}. Vuelve a crear el conjunto con el que indique «seleccionado»."
+
+    return {
+        "type": "dichotomy",
+        "n_responses": n_responses,
+        "n_cases": n_cases,
+        "categories": categories,
+        "warning": warning,
+    }
 
 
 def build_category_summary(df: pd.DataFrame, variables: list[str]) -> dict:
-    parts = [df[v].dropna().astype(str) for v in variables]
+    parts = [statsmod.as_text(df[v].dropna()) for v in variables]
     stacked = pd.concat(parts, axis=0) if parts else pd.Series(dtype=object)
     vc = stacked.value_counts()
 

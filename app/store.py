@@ -9,6 +9,8 @@ import uuid
 
 import pandas as pd
 
+from .stats import as_text, category_order
+
 SESSION_TTL_SECONDS = 4 * 60 * 60  # 4 horas
 
 _SESSIONS: dict[str, dict] = {}
@@ -72,15 +74,18 @@ def set_column(session_id: str, name: str, series: pd.Series) -> None:
 
 
 def relabel_column(session_id: str, var: str, mapping: dict[str, str]) -> None:
+    """Cambia el texto de las categorías conservando su orden.
+
+    Si varias categorías pasan a tener la misma etiqueta, la resultante ocupa
+    el lugar de la primera de ellas.
+    """
     session = _get_record(session_id)
     df = session["df"]
-
-    def apply(v):
-        if pd.isna(v):
-            return v
-        return mapping.get(str(v), str(v))
-
-    df[var] = df[var].map(apply)
+    text = as_text(df[var])
+    ordered = category_order(df[var], text.dropna().unique().tolist())
+    categories = list(dict.fromkeys(mapping.get(label, label) for label in ordered))
+    renamed = text.map(lambda label: mapping.get(label, label), na_action="ignore")
+    df[var] = pd.Categorical(renamed, categories=categories, ordered=True)
 
 
 def upsert_mrset(session_id: str, name: str, definition: dict) -> None:

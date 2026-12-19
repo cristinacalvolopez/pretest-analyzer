@@ -10,11 +10,11 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 
-from .stats import category_order, classify_role
+from .stats import as_text, category_order, classify_role, is_scale
 
 
 def _reference_category(series: pd.Series, override: str | None) -> tuple[str, list[str]]:
-    labels = series.dropna().astype(str).unique().tolist()
+    labels = as_text(series.dropna()).unique().tolist()
     ordered = category_order(series, labels)
     if not ordered:
         raise ValueError("La variable no tiene categorías con datos.")
@@ -35,7 +35,7 @@ def _build_design(df: pd.DataFrame, independents: list[str], references: dict[st
             meta.append({"variable": var, "type": "numeric", "column": var})
         else:
             ref, ordered = _reference_category(series, references.get(var))
-            str_series = series.astype(str)
+            str_series = as_text(series)
             for label in ordered:
                 if label == ref:
                     continue
@@ -87,6 +87,12 @@ def _validate_common(df: pd.DataFrame, dependent: str, independents: list[str]) 
     if not independents:
         raise ValueError("Selecciona al menos una variable independiente.")
 
+    open_vars = [v for v in independents if classify_role(df[v]) == "open"]
+    if open_vars:
+        raise ValueError(
+            f'"{open_vars[0]}" es una variable abierta (texto, fecha o identificador) y no puede usarse como predictor.'
+        )
+
     sub = df[[dependent] + independents].dropna()
     n_predictors_upper_bound = sum(
         (df[v].nunique(dropna=True) - 1) if classify_role(df[v]) == "categorical" else 1 for v in independents
@@ -101,8 +107,8 @@ def _validate_common(df: pd.DataFrame, dependent: str, independents: list[str]) 
 
 def run_linear(df: pd.DataFrame, dependent: str, independents: list[str], references: dict[str, str] | None = None) -> dict:
     references = references or {}
-    if classify_role(df[dependent]) != "numeric":
-        raise ValueError("La variable dependiente debe ser numérica continua para una regresión lineal.")
+    if not is_scale(df[dependent]):
+        raise ValueError("La variable dependiente debe ser numérica, con más de dos valores, para una regresión lineal.")
 
     sub = _validate_common(df, dependent, independents)
     y = sub[dependent].astype(float)
@@ -132,13 +138,13 @@ def run_logistic(df: pd.DataFrame, dependent: str, independents: list[str], refe
     if classify_role(dep_series) != "categorical":
         raise ValueError("La variable dependiente debe ser categórica para una regresión logística.")
 
-    dep_labels = category_order(dep_series, dep_series.dropna().astype(str).unique().tolist())
+    dep_labels = category_order(dep_series, as_text(dep_series.dropna()).unique().tolist())
     if len(dep_labels) != 2:
         raise ValueError("La regresión logística requiere una variable dependiente con exactamente 2 categorías.")
     dep_ref, dep_event = dep_labels[0], dep_labels[1]
 
     sub = _validate_common(df, dependent, independents)
-    y = (sub[dependent].astype(str) == dep_event).astype(float)
+    y = (as_text(sub[dependent]) == dep_event).astype(float)
     X, meta = _build_design(sub, independents, references)
     X = sm.add_constant(X, has_constant="add")
 

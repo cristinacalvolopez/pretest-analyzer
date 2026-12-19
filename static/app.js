@@ -30,6 +30,9 @@
     return escapeHtml(name);
   }
 
+  const ROLE_BADGES = { numeric: "num", categorical: "cat", open: "abierta" };
+  const roleBadge = (role) => `<span class="badge badge--${role}">${ROLE_BADGES[role]}</span>`;
+
   async function postJson(url, body) {
     const res = await fetch(url, {
       method: "POST",
@@ -224,7 +227,7 @@
           <div class="var-item__name" title="${escapeHtml(primary)}">${escapeHtml(primary)}</div>
           <div class="var-item__meta">${secondary ? `${escapeHtml(secondary)} · ` : ""}${v.n_unique} valores · ${v.n_missing} perdidos</div>
         </div>
-        <span class="badge badge--${v.role}">${v.role === "numeric" ? "num" : "cat"}</span>
+        ${roleBadge(v.role)}
       `;
       item.addEventListener("click", () => selectVariable(v.name));
       list.appendChild(item);
@@ -291,18 +294,24 @@
       content.innerHTML = `
         <div class="card">
           <div class="var-card-header">
-            <h3>${varHeadingHtml(name, data.label)} <span class="badge badge--categorical">categórica</span></h3>
+            <h3>${varHeadingHtml(name, data.label)} <span class="badge badge--${data.role}">${data.role === "open" ? "abierta" : "categórica"}</span></h3>
             ${actions}
           </div>
           <div class="stat-grid">
             ${statTile("N", s.n)}
             ${statTile("Perdidos", s.missing)}
-            ${statTile("Categorías", s.n_unique)}
+            ${statTile(data.role === "open" ? "Valores distintos" : "Categorías", s.n_unique)}
+            ${s.mean !== undefined ? `
+              ${statTile("Media", fmt(s.mean))}
+              ${statTile("Desv. típica", fmt(s.sd))}
+              ${statTile("Mediana", fmt(s.median))}` : ""}
           </div>
+          ${s.mean !== undefined ? `<p class="modal-hint" style="margin-top:12px">La media solo tiene sentido si los valores forman una escala, no si son códigos de categorías.</p>` : ""}
+          ${data.role === "open" ? `<p class="modal-hint" style="margin-top:12px">Variable abierta (texto, fecha o identificador): casi cada caso tiene un valor distinto. Recodifícala para usarla en cruces y modelos.</p>` : ""}
         </div>
         <div class="card">
           <h3>Frecuencias</h3>
-          <div id="freqChart" class="chart chart--horizontal"></div>
+          ${data.role === "open" ? "" : '<div id="freqChart" class="chart chart--horizontal"></div>'}
           <table style="margin-top:20px">
             <thead><tr><th>Categoría</th><th>N</th><th>%</th></tr></thead>
             <tbody>
@@ -311,7 +320,7 @@
           </table>
         </div>
       `;
-      renderFrequencyChart(el("freqChart"), data.frequencies);
+      if (data.role !== "open") renderFrequencyChart(el("freqChart"), data.frequencies);
     }
 
     content.querySelector('[data-action="rename"]').addEventListener("click", () => openRenameModal(name));
@@ -851,6 +860,7 @@
           ${statTile("Casos", data.n_cases)}
           ${statTile("Categorías", data.categories.length)}
         </div>
+        ${data.warning ? `<p class="warning-note">${escapeHtml(data.warning)}</p>` : ""}
       </div>
       <div class="card">
         <h3>Frecuencias</h3>
@@ -893,7 +903,7 @@
       <label class="checklist-item">
         <input type="checkbox" class="mrset-var-checkbox" value="${escapeHtml(v.name)}">
         <span>${escapeHtml(v.name)}</span>
-        <span class="badge badge--${v.role}">${v.role === "numeric" ? "num" : "cat"}</span>
+        ${roleBadge(v.role)}
       </label>
     `).join("");
 
@@ -974,7 +984,7 @@
   function populateRegressionDependent() {
     const select = el("regDependent");
     const eligible = state.regressionType === "linear"
-      ? state.variables.filter((v) => v.role === "numeric")
+      ? state.variables.filter((v) => v.is_scale)
       : state.variables.filter((v) => v.role === "categorical" && v.n_unique === 2);
     const prev = select.value;
     select.innerHTML = eligible.length
@@ -994,7 +1004,7 @@
     const previouslyChecked = new Set(
       Array.from(container.querySelectorAll(".reg-var-checkbox:checked")).map((c) => c.value)
     );
-    const eligible = state.variables.filter((v) => v.name !== dep);
+    const eligible = state.variables.filter((v) => v.name !== dep && v.role !== "open");
 
     if (!eligible.length) {
       container.innerHTML = `<div class="text-secondary" style="font-size:12.5px;padding:6px 4px">No hay variables disponibles.</div>`;
@@ -1006,7 +1016,7 @@
         <label class="checklist-item">
           <input type="checkbox" class="reg-var-checkbox" value="${escapeHtml(v.name)}" ${previouslyChecked.has(v.name) ? "checked" : ""}>
           <span>${escapeHtml(varLabelText(v))}</span>
-          <span class="badge badge--${v.role}">${v.role === "numeric" ? "num" : "cat"}</span>
+          ${roleBadge(v.role)}
         </label>
         ${v.role === "categorical" ? `<select class="reg-ref-select" data-var="${escapeHtml(v.name)}" hidden></select>` : ""}
       </div>
